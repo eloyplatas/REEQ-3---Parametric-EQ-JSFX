@@ -171,10 +171,57 @@ function ne_amp(v) local(c, k) (
   v / (1 + abs(v / c) ^ k) ^ (1 / k);
 );
 
+/*
+ * ReEQ3 3.8 antiderivative anti-aliasing (ADAA) of the BA283 stage, after Parker, Zavalishin and Le
+ * Bivic (DAFx 2016) and Bilbao et al. (IEEE SPL 2017), as Jatin Chowdhury's notes present it: the
+ * stage's departure from a straight line, g(v) = amp(v) - v, is replaced by the difference quotient of
+ * its antiderivative, (G(v[n]) - G(v[n-1])) / (v[n] - v[n-1]); the straight part goes through a
+ * half-sample all-pass (Thiran, a = 1/3) so the two stay lined up, and quiet material is untouched.
+ * G is a table over +-NE_AAV volts (Hermite between its points, with g as the slopes), extended past it
+ * with the stage held at its ends.
+ */
+function ne_aa_setup() local(i, v, h, a, b) (
+  NE_AAN = 16384; NE_AAV = 400; h = 2 * NE_AAV / (NE_AAN - 1); NE_AAH = h;
+  // The stage's small signal slope goes to the linear (half sample) path, so ADAA's two tap average
+  // only touches what the stage adds, and the small signal response stays that of the circuit
+  NE_AAK = (ne_amp(0.001) - ne_amp(-0.001)) / 0.002;
+  i = 0;
+  loop(NE_AAN, v = -NE_AAV + i * h; NE_AAG[i] = ne_amp(v) - NE_AAK * v; i += 1);
+  // G by Simpson on each step (the midpoint evaluated), from -NE_AAV
+  NE_AAF[0] = 0; i = 1;
+  loop(NE_AAN - 1,
+    v = -NE_AAV + (i - 0.5) * h;
+    NE_AAF[i] = NE_AAF[i - 1] + h / 6 * (NE_AAG[i - 1] + 4 * (ne_amp(v) - NE_AAK * v) + NE_AAG[i]);
+    i += 1;
+  );
+);
+function ne_G(v) local(u, i, t, t2, t3, f0, f1, g0, g1, va, vb, aa, ab) (
+  u = (v + NE_AAV) / NE_AAH;
+  u < 0 ? (
+    // Below the table: the stage holds amp(-NE_AAV)
+    vb = -NE_AAV; ab = ne_amp(vb);
+    NE_AAF[0] + ab * (v - vb) - 0.5 * NE_AAK * (v * v - vb * vb);
+  ) : u >= NE_AAN - 1 ? (
+    va = NE_AAV; aa = ne_amp(va);
+    NE_AAF[NE_AAN - 1] + aa * (v - va) - 0.5 * NE_AAK * (v * v - va * va);
+  ) : (
+    i = floor(u); t = u - i; t2 = t * t; t3 = t2 * t;
+    f0 = NE_AAF[i]; f1 = NE_AAF[i + 1]; g0 = NE_AAG[i] * NE_AAH; g1 = NE_AAG[i + 1] * NE_AAH;
+    (2 * t3 - 3 * t2 + 1) * f0 + (t3 - 2 * t2 + t) * g0 + (-2 * t3 + 3 * t2) * f1 + (t3 - t2) * g1;
+  );
+);
+function ne_amp_aa(v) instance(v1, ax1, ay1) local(d, r, lin) (
+  d = v - v1;
+  r = abs(d) > 0.0001 ? (ne_G(v) - ne_G(v1)) / d : ne_amp(0.5 * (v + v1)) - NE_AAK * 0.5 * (v + v1);
+  lin = 0.3333333333333333 * v + ax1 - 0.3333333333333333 * ay1;
+  ax1 = v; ay1 = lin; v1 = v;
+  NE_AAK * lin + r;
+);
+
 function ne_tick(x, g) instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) local(vs, base, l, f, fp, va, y) (
   vs = x * TX_VFS * g / NE_N;
   pu = vs * vs;
-  vs = ne_amp(vs);
+  vs = ADAA_On && OS_Q == 0 ? this.aa.ne_amp_aa(vs) : ne_amp(vs);
   pc = vs * vs;
   hy = NE_HP * (hy + vs - hx); hx = vs; vs = hy;
   base = lam + NE_T * 0.5 * vp;
@@ -195,6 +242,7 @@ function ne_tick(x, g) instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) local(v
 
 function ne_reset() instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) (
   lam = vp = x1 = x2 = y1 = y2 = hx = hy = pu = pc = 0;
+  this.aa.v1 = this.aa.ax1 = this.aa.ay1 = 0;
 );
 
 /*

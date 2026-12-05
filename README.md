@@ -4,7 +4,7 @@
 
 ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0** de Justin Johnson ([ReJJ](https://github.com/Justin-Johnson/ReJJ), MIT) y le añade las funciones de FabFilter Pro‑Q 4 que se pueden hacer en JSFX. Conserva todo lo de ReEQ²: 16 bandas, filtros ajustados a la curva analógica hasta Nyquist, dinámica por banda con tres sidechains, lookahead, analizador y temas.
 
-**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.7.0**.
+**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.8.0**.
 
 ## Instalación
 
@@ -16,6 +16,16 @@ ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0*
 3. Requisitos: REAPER 7.45 o posterior (lo mismo que ReEQ² 2.2). La lista de instancias usa `get_host_placement`, disponible desde REAPER 6.74.
 
 > Para escribir valores en la ventana del plugin, activa *Send all keyboard input to plug-in* en el menú de la ventana de FX. Si no, REAPER intercepta las teclas.
+
+## Novedades de la 3.8
+
+- **Modo Resonance** en las bandas espectrales (interruptor `RES` bajo Density): cada bin se dispara por lo que sobresale de la media de su octava (umbral `ABOVE`, 0–24 dB), no por su nivel absoluto. Una resonancia se doma igual a cualquier nivel y el material denso y plano no se toca. Medido: −10,5 dB sobre un tono a −6 y a −30 dB; el ruido rosa solo, <0,1 dB.
+- **Draw**: botón junto al rango de la gráfica. Dibuja la curva que quieres (clic derecho borra) y se ajustan 4, 6, 8 o 12 campanas; *Apply* las pone en bandas libres. El ajustador de EQ Match ahora refina frecuencia, Q y ganancia de cada campana.
+- **Fase mixta**: tercer modo de procesado, *Mixed*. Las bandas con `LIN` van en fase lineal y el resto en fase mínima; sin bandas LIN no hay latencia.
+- **Auto gain por sonoridad**: clic derecho en *Auto* › *Loudness*. Mide la sonoridad ponderada K (BS.1770) de la salida frente a la entrada en 3 s, con todo incluido (dinámica, Clarity, Character, transformador), ±12 dB, se desliza en 2 s y se congela en silencio o con Delta.
+- **Cortes brickwall** (`BRICK` en la cabecera de los cortes): elíptico de orden 12, 0,05 dB de rizado, ≥100 dB de rechazo, en Zero Latency y en Linear Phase.
+- **ADAA** (anti-aliasing por antiderivada, *Processing › Anti-alias*, activado por defecto) en Character y en la etapa BA283 del Neve cuando Oversample está en Off: el aliasing de Character Warm baja de −26 a −36 dB en total (de −60 a −79 dB a 3 kHz con un seno de 9 kHz), sin latencia ni cambio en la respuesta.
+- Las ideas de Resonance, Draw, fase mixta, auto gain por sonoridad y brickwall vienen de [OpenFilter](https://github.com/asantamarian/openfilter) (AGPL-3.0); el código de ReEQ³ es propio. ADAA según Parker, Zavalishin y Le Bivic (DAFx 2016), Bilbao et al. (IEEE SPL 2017) y las [notas de Jatin Chowdhury](https://ccrma.stanford.edu/~jatin/Notebooks/adaa.html).
 
 ## Novedades respecto a ReEQ²
 
@@ -162,7 +172,8 @@ Una instancia nueva arranca con el espectro del analizador en **Full**, los ajus
 - ReEQ³ es un archivo distinto: los proyectos con ReEQ² no cambian hasta que ejecutes el script de migración.
 - Desde la 3.7, los sliders 9 y 10 son **Mix** y **Bypass**. El techo y el suelo del analizador, que estaban ahí, pasan al estado guardado, y los proyectos anteriores se convierten al cargar.
 - Los sliders 1‑233 son los de ReEQ². ReEQ³ añade los sliders 234‑238 (Output Pan, Pan Mode, Character, Processing Mode y Linear Phase Resolution), 239‑250 (modo Luftikus) 251‑253 (transformador de salida: encendido, drive y modelo) y 254‑256 (Clarity: encendido, Recover y Tame).
-- El estado guardado es la versión 123. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
+- La 3.8 añade el valor *Mixed* al slider 237 (Processing Mode).
+- El estado guardado es la versión 124. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
 
 ## Limitaciones conocidas
 
@@ -182,4 +193,5 @@ MIT.
 - © 2021–2026 Justin Johnson, por ReEQ².
 - El núcleo de los filtros deriva de ivantsov-filters de Yuriy Ivantsov (MIT).
 - El modo Luftikus es un port de Luftikus, © 2019 lkjb (MIT).
+- Ideas de la 3.8 a partir de OpenFilter (AGPL-3.0), sin código suyo.
 - Las licencias están en el código.

@@ -164,6 +164,35 @@ function ri_flat_tilt(plan, n, hz, db) local(st, j, f, done_hi, done_lo) (
 
 // Whether a band's design is the one section the dynamic engine glides through its curve cache: a 12
 // dB/oct bell or shelf
+/*
+ * ReEQ3 3.8 Brickwall cut: a 12th-order elliptic prototype (0.05 dB of pass-band ripple, 100 dB of stop
+ * band; scipy's ellipap(12, 0.05, 100)), edge of the pass band at hz. Each pole pair and its zero pair
+ * on the imaginary axis is a notch at the zeros' frequency (its poles as damped as the pair) and a
+ * shelf that moves those poles to the pair's: a high shelf for the high cut (unity in the pass band,
+ * the stop band at the shelf's top) or a low shelf for the low cut (s -> 1/s: the zeros and poles
+ * mirrored about hz). Twelve records, highest-Q poles with the nearest zeros.
+ */
+function ri_elliptic(plan, n, lowcut, hz) local(i, wz, wp, zt, z, p, q) (
+  i = 0;
+  loop(6,
+    wz = i == 0 ? 1.178226043 : i == 1 ? 1.2228577201 : i == 2 ? 1.339572307 : i == 3 ? 1.6171813514 : i == 4 ? 2.3933713492 : 6.7111081179;
+    wp = i == 0 ? 1.0108391369 : i == 1 ? 0.9805341136 : i == 2 ? 0.9104171646 : i == 3 ? 0.7837274602 : i == 4 ? 0.5901180044 : 0.3809733829;
+    zt = i == 0 ? 0.0151430487 : i == 1 ? 0.0521403628 : i == 2 ? 0.1124072932 : i == 3 ? 0.2241505128 : i == 4 ? 0.4460232651 : 0.8642544265;
+    lowcut ? (z = hz / wz; p = hz / wp) : (z = hz * wz; p = hz * wp);
+    q = 0.5 / zt;
+    n < RI_MAX_SECTIONS ? (ri_record(plan, n, 6, 2, z, q, 0); n += 1);
+    // High cut: high shelf (kind 3) from the zeros' frequency (its zeros) to the pair's (its poles), DC 1.
+    // Low cut: low shelf (kind 4), unity at the top.
+    n < RI_MAX_SECTIONS ? (
+      lowcut ? ri_record(plan, n, 4, 2, sqrt(z * p), q, 40 * log10(z / p))
+             : ri_record(plan, n, 3, 2, sqrt(z * p), q, 40 * log10(p / z));
+      n += 1;
+    );
+    i += 1;
+  );
+  n;
+);
+
 function ri_single_section(type, slope) (
   (type === 0 && slope <= 1.0001) || ((type === 3 || type === 4) && abs(slope - 1) < 0.0001);
 );
@@ -179,6 +208,8 @@ function ri_recipe(plan,type,hz,q,db,slope,dynamic) local(n,i,ord,k,qq,cut,t,fr,
       k=type===3?4:3;
       abs(slope-1)<0.0001 ? (ri_record(plan,0,k,2,hz,q,db);n=1;) : n=ri_hz_shelf(plan,0,k,hz,q/0.7071,db,slope+1);
     );
+  ):(type===1 || type===2 || type===5 || type===6) && slope >= 98 ? (
+    n=ri_elliptic(plan,0,type<=2,hz);
   ):type===1 || type===2 || type===5 || type===6 ? (
     slope=min(max(slope,0),19);
     ord=min(20,max(1,floor(slope+0.000001)+1));fr=slope+1-ord;k=type<=2?0:1;i=0;
