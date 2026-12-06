@@ -125,7 +125,9 @@ function tx_tick(x, g) instance(lam, vp, x1, x2, y1, y2) local(vs, base, l, f, f
     n < 3 && abs(dl) > TX_LK * 0.000000000001;
   );
   lam = l;
-  tx_idi(l);
+  // ReEQ3 3.11: the current at the final flux from the last evaluation and its slope (the step is tiny
+  // by then), not a fourth evaluation
+  TXI += TXD * -dl;
   va = (vs / TX_R1 - TXI) / TX_G;
   vp = va;
   va *= TX_NORM / (TX_VFS * g);
@@ -273,7 +275,7 @@ function ne_tick(x, g) instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) local(v
     n < 3 && abs(dl) > NE_LK * 0.000000000001;
   );
   lam = l;
-  ne_idi(l + NE_L0B);
+  NEI += NED * -dl;
   va = (vs / NE_R1 - (NEI - NE_IDC)) / NE_G;
   vp = va;
   va *= NE_NORM * NE_N / (TX_VFS * g);

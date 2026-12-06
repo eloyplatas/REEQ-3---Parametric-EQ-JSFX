@@ -4,7 +4,7 @@
 
 ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0** de Justin Johnson ([ReJJ](https://github.com/Justin-Johnson/ReJJ), MIT) y le añade las funciones de FabFilter Pro‑Q 4 que se pueden hacer en JSFX. Conserva todo lo de ReEQ²: 16 bandas, filtros ajustados a la curva analógica hasta Nyquist, dinámica por banda con tres sidechains, lookahead, analizador y temas.
 
-**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.10.0**.
+**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.10.1**.
 
 ## Instalación
 
@@ -18,6 +18,8 @@ ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0*
 > Para escribir valores en la ventana del plugin, activa *Send all keyboard input to plug-in* en el menú de la ventana de FX. Si no, REAPER intercepta las teclas.
 
 ## Novedades de la 3.10
+
+- **3.10.1**: optimizaciones sin cambios en el sonido: sobremuestreo con la mitad de multiplicaciones (Character a 2x/4x un 25 % más barato), Luftikus un 20 % y los transformadores a 4x un 10–17 %.
 
 - **Offset M/S**: retrasa la Side o la Mid de toda la salida hasta 20 ms (Processing › M/S Offset; deslizador cúbico, fraccional, sin latencia). Se guarda con el proyecto; no es automatizable porque no quedan sliders libres.
 - **FX por banda** (botón `FX` en la cabecera del panel de banda): un **Character** propio (Clean, Subtle o Warm) y el mismo **offset M/S**, solo sobre la zona de frecuencias de la banda (alrededor de una campana, por debajo de un shelf de graves o un corte de agudos, por encima de un shelf de agudos o un corte de graves). Con FX apagado la banda no se toca.

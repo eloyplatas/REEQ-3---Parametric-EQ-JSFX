@@ -198,17 +198,31 @@ function lf_block(sr, g10, g40, g160, g640, g2k5, air, hitype, keep, analog, mas
  * the input and scaled by its summing gain; the sum times the global gain and the trim. Analog adds the
  * original's tiny noise at each filter's input and at the output.
  */
-function lf_tick(x, ch) local(i, c, s, xn, y, acc, n, gb) (
-  acc = 0; i = 0; gb = ch * 6;
+function lf_tick(x, ch) local(i, c, s, xn, y, acc, n, gb, g) (
+  gb = ch * 6;
   n = LF_HIT > 0 ? 6 : 5;
-  loop(n,
-    c = LF_CO + i * 5; s = LF_ST + (gb + i) * 4;
-    xn = LF_Analog ? x + 0.00001 * (rand(1) - 0.5) : x;
-    y = xn * c[0] + s[0] * c[1] + s[1] * c[2] - s[2] * c[3] - s[3] * c[4];
-    !LF_Analog && y > -0.0000000001 && y < 0.0000000001 ? y = 0;
-    s[1] = s[0]; s[0] = xn; s[3] = s[2]; s[2] = y;
-    acc += (y * LF_PG[gb + i] + x) * LF_G[gb + i];
-    i += 1;
+  LF_Analog ? (
+    acc = 0; i = 0;
+    loop(n,
+      c = LF_CO + i * 5; s = LF_ST + (gb + i) * 4;
+      xn = x + 0.00001 * (rand(1) - 0.5);
+      y = xn * c[0] + s[0] * c[1] + s[1] * c[2] - s[2] * c[3] - s[3] * c[4];
+      s[1] = s[0]; s[0] = xn; s[3] = s[2]; s[2] = y;
+      acc += (y * LF_PG[gb + i] + x) * LF_G[gb + i];
+      i += 1;
+    );
+  ) : (
+    // ReEQ3 3.11: the plain path without the noise: the dry share of the sum (x times the summing gains)
+    // in one multiply, each filter's state walked with one pointer, and its wet gain premultiplied
+    acc = 0; g = 0; i = 0; c = LF_CO; s = LF_ST + gb * 4;
+    loop(n,
+      y = x * c[0] + s[0] * c[1] + s[1] * c[2] - s[2] * c[3] - s[3] * c[4];
+      y > -0.0000000001 && y < 0.0000000001 ? y = 0;
+      s[1] = s[0]; s[0] = x; s[3] = s[2]; s[2] = y;
+      acc += y * LF_PG[gb + i] * LF_G[gb + i]; g += LF_G[gb + i];
+      c += 5; s += 4; i += 1;
+    );
+    acc += x * g;
   );
   // With the Air type off its filter still runs (all zero), as in the original
   n == 5 ? (s = LF_ST + (gb + 5) * 4; s[1] = s[0]; s[0] = x; s[3] = s[2]; s[2] = 0);

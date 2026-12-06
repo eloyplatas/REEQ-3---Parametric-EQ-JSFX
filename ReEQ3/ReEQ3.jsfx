@@ -1,6 +1,6 @@
 desc: ReEQ3 - Parametric Graphic Equalizer
 tags filters
-version: 3.10.0  //<--- Make sure you change VERSION below if this changes!!
+version: 3.10.1  //<--- Make sure you change VERSION below if this changes!!
 author: Eloy Platas, after ReEQ2 by Justin Johnson
 license: MIT
 
@@ -317,7 +317,7 @@ options:no_meter gmem=ReEQ3 maxmem=16777216
 @init
 
 // This should be the same as in the comment header
-#VERSION = "3.10.0";
+#VERSION = "3.10.1";
 
 gfx_ext_retina  = 1;
 
@@ -2290,7 +2290,7 @@ function lp_build() local(b, k, row, sp, sh, g, m, a, c, mm, x0, x1, sc) (
       k = 0;
       loop(LP_NB,
         m = row[k];
-        sp >= 0 ? m *= 10 ^ (sp[k] * sh[k] * sc * 0.05);
+        sp >= 0 ? m *= exp(sp[k] * sh[k] * sc * 0.1151292546497023);
         g == 0 ? (
           LP_M11[k] *= m; LP_M12[k] *= m; LP_M21[k] *= m; LP_M22[k] *= m;
         ) : g == 3 ? (
