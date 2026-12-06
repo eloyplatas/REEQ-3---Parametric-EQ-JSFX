@@ -1,6 +1,6 @@
 desc: ReEQ3 - Parametric Graphic Equalizer
 tags filters
-version: 3.8.0  //<--- Make sure you change VERSION below if this changes!!
+version: 3.9.0  //<--- Make sure you change VERSION below if this changes!!
 author: Eloy Platas, after ReEQ2 by Justin Johnson
 license: MIT
 
@@ -262,7 +262,7 @@ slider233:Lookahead_Value=0<0,3,1{Off,1 ms,5 ms,10 ms}>-Lookahead
 slider234:Out_Pan=0<-100,100,0.1>-Output Pan
 slider235:Out_PanMode=0<0,1,1{Left/Right,Mid/Side}>-Output Pan Mode
 slider236:Character=0<0,2,1{Clean,Subtle,Warm}>-Character
-slider237:Proc_Mode=0<0,2,1{Zero Latency,Linear Phase,Mixed}>-Processing Mode
+slider237:Proc_Mode=0<0,3,1{Zero Latency,Linear Phase,Mixed,Natural Phase}>-Processing Mode
 slider238:LP_Res=1<0,3,1{Low,Medium,High,Very High}>-Linear Phase Resolution
 
 // ReEQ3 Luftikus mode (a port of lkjb's Luftikus): on, the five bands (-10..10), Air (0..10) and its
@@ -317,7 +317,7 @@ options:no_meter gmem=ReEQ3 maxmem=16777216
 @init
 
 // This should be the same as in the comment header
-#VERSION = "3.8.0";
+#VERSION = "3.9.0";
 
 gfx_ext_retina  = 1;
 
@@ -1005,6 +1005,7 @@ function band_set_filter(t, f, g, qval, slope)
 function band_set_visual(t,f,g,qval,slope)
   instance(type,frequency,gain,q,filter)(
   type=t;frequency=f;gain=g;q=qval;
+  Gfx_CurveVer += 1;
   mix_morph(t, g, qval, slope);
   ri_recipe(filter.plan,MM_T,f,MM_Q,MM_G,MM_S,0);filter.ri_prepare_visual();
 );
@@ -1085,11 +1086,28 @@ function dyn_det_q(b) (
  * holding the dynamics for that long. The detector follows straight away.
  */
 function band_dyn_set_filter(b, scal)
-  instance (filter, det, dgap, dkrms, dstatic_glide, dlive, dtype, dsf, dsq, dsg, dss, dtf, dtq, dtg, dts,
-            dsmooth, dnorm, dlink, dslope, dsl_live) local (t, f) (
+  instance (filter, pfilt, det, dgap, dkrms, dstatic_glide, dlive, dtype, dsf, dsq, dsg, dss, dtf, dtq, dtg, dts,
+            dsmooth, dnorm, dlink, dslope, dsl_live, dpar, dpar_r) local (t, f, r) (
   t = Band_Type[b];
   dtf = Band_Frequency[b]; dtq = band_q_eff(b, Band_Gain[b] * scal); dtg = Band_Gain[b]; dts = scal; dslope = Band_Slope[b];
-  !dlive || t != dtype || dslope != dsl_live ? (
+  // ReEQ3 3.9 parallel dynamics: the band's own filter stays put at its static gain, like any static band,
+  // and a second copy of the band's shape at the full dynamic range, run after it, is blended in by the
+  // detector: out = h + k (H_range(h) - h). No coefficient ever moves while the dynamics work, so fast
+  // attacks leave no modulation residue, and the blend costs one multiply a sample. At full action the band
+  // is exactly the static band followed by a band at the range; in between, a bell with the full-range
+  // bell's poles (a constant-denominator bell), whose centre gain is exactly the dynamic gain.
+  Dyn_Par && !LP_Band[b] ? (
+    !dpar ? (dpar = 1; dlive = 0; det.ivf_reset());
+    this.band_set_filter(t, dtf, dtg * scal, dtq, band_slope_eff(b));
+    r = Band_Dynamic_Range[b] * scal;
+    abs(r) > 0.01 ? pfilt.ri_config(t, dtf, r, band_q_eff(b, r), band_slope_eff(b), 0) : pfilt.ri_off();
+    dpar_r = r;
+    dtype = t; dsl_live = dslope;
+  ) : dpar ? (
+    // Back to gliding sections (the band went into the linear phase engine, or parallel was switched off)
+    dpar = 0; dlive = 0; pfilt.ri_off();
+  );
+  !dpar && (!dlive || t != dtype || dslope != dsl_live) ? (
     dtype = t; dsl_live = dslope;
     dsf = dtf; dsq = dtq; dsg = dtg; dss = dts;
     this.band_dyn_section(t, dsf, dsq, (dsg + dgap) * dss);
@@ -1155,10 +1173,12 @@ function band_dyn_block(b)
  * The band is no longer dynamic: forget its state
  */
 function band_dyn_reset()
-  instance (filter, dms0, dms1, dg, dg1, dg2, dgap, dcnt, dlive, dpend) (
+  instance (filter, pfilt, dms0, dms1, dg, dg1, dg2, dgap, dcnt, dlive, dpend, dpar, pk, pkstep, pcnt) (
   dms0 = dms1 = dg = dg1 = dg2 = dgap = 0;
   dcnt = 0;
   dlive = dpend = 0;
+  dpar ? (dpar = 0; pfilt.ri_off());
+  pk = pkstep = pcnt = 0;
 
 );
 
@@ -1177,8 +1197,8 @@ function band_off()
 function band_dyn_tick(b, grp, src)
   instance (filter, det, dms0, dms1, dkrms, dg, dg1, dg2, dgap, dcnt, dthr, dratio, drange, datt, drel,
             datt2, drel2, dauto, dstatic_glide, dsf, dsq, dsg, dss, dtf, dtq, dtg, dts, dsmooth, dlive, dpend,
-            dnorm, dslope)
-  local (l, r, x, lvl, over, y, want, mv) (
+            dnorm, dslope, dpar, dpar_r, pk, pkstep, pcnt)
+  local (l, r, x, lvl, over, y, want, mv, kt) (
   // The detector's input in the band's placement: Stereo hears the louder of left and right
   // (a silent sidechain gets the same tiny offset as the main input, and the RMS a tiny floor, so
   // neither decays into denormals)
@@ -1226,6 +1246,13 @@ function band_dyn_tick(b, grp, src)
     // A spectral band's change is per bin: the engine reports it
     !LP_Spec[b] ? Band_Dyn_Gain[b] = dg;
 
+    // ReEQ3 3.9 parallel: the blend that gives the change at the band's centre, reached by a straight line
+    // over the next DYN_STEP samples
+    dpar ? (
+      kt = abs(dpar_r) > 0.01 ? (10 ^ (dg * dts * 0.05) - 1) / (10 ^ (dpar_r * 0.05) - 1) : 0;
+      kt = min(max(kt, 0), 1.2);
+      pkstep = (kt - pk) / DYN_STEP; pcnt = DYN_STEP;
+    ) : (
     // Static settings glide towards their targets (frequency and Q on a log scale), and land when close
     mv = abs(dg - dgap) > (ri_single_section(Band_Type[b], dslope) ? 0.01 : 0.2);
     dlive && (dsf != dtf || dsq != dtq || dsg != dtg || dss != dts) ? (
@@ -1249,6 +1276,26 @@ function band_dyn_tick(b, grp, src)
       this.band_dyn_section(Band_Type[b], dsf, dsq, (dsg + dgap) * dss);
 
     );
+    );
+  );
+);
+
+/*
+ * ReEQ3 3.9: one sample of a parallel dynamic band's blend, after the band's own filter, in its placement
+ */
+function band_par(grp) instance (pfilt, pk, pkstep, pcnt) local (m, sd) (
+  pcnt > 0 ? (pk += pkstep; pcnt -= 1);
+  grp === 1 || grp === 2 ? (
+    m = (spl0 + spl1) * 0.5; sd = (spl0 - spl1) * 0.5;
+    par_io.l = grp === 1 ? m : 0; par_io.r = grp === 2 ? sd : 0;
+    pfilt.ri_process(par_io);
+    grp === 1 ? m += pk * (par_io.l - m) : sd += pk * (par_io.r - sd);
+    spl0 = m + sd; spl1 = m - sd;
+  ) : (
+    par_io.l = grp === 4 ? 0 : spl0; par_io.r = grp === 3 ? 0 : spl1;
+    pfilt.ri_process(par_io);
+    grp !== 4 ? spl0 += pk * (par_io.l - spl0);
+    grp !== 3 ? spl1 += pk * (par_io.r - spl1);
   );
 );
 
@@ -1320,6 +1367,7 @@ function band_dyn_defaults(b) (
   Band_Spectral[b] = 0;
   Band_SpecDensity[b] = 50;
   Band_SpecTilt[b] = 1;
+  Band_SpecSkew[b] = 1;
   Band_SpecMode[b] = 0;
   Band_Lin[b] = Band_Brick[b] = 0;
   Band_Dyn_AutoLvl[b] = -60;
@@ -1345,6 +1393,7 @@ function band_dyn_copy(b, other) (
   Band_Spectral[b] = Band_Spectral[other];
   Band_SpecDensity[b] = Band_SpecDensity[other];
   Band_SpecTilt[b] = Band_SpecTilt[other];
+  Band_SpecSkew[b] = Band_SpecSkew[other];
   Band_SpecMode[b] = Band_SpecMode[other];
   Band_Lin[b] = Band_Lin[other]; Band_Brick[b] = Band_Brick[other];
 );
@@ -2172,7 +2221,7 @@ function lp_build() local(b, k, row, sp, sh, g, m, a, c, mm, x0, x1, sc) (
  * bin. Leaves the change in dB (before the band's shape) in its LP_SPG row.
  */
 function lp_spectral(b) local(g, lv, sh, sp, k, thr, ratio, range, over, y, want, tilt, f, df, dens, wo, a,
-                              v, hop_ms, atk, rel, att_ms, rel_ms, worst, lvl, lmax, i0, resm, rl, acc, lo, hi) (
+                              v, hop_ms, atk, rel, att_ms, rel_ms, worst, lvl, lmax, i0, resm, rl, acc, lo, hi, skw, den, atr, rlr, key) (
   df = srate / LP_N;
   g = Band_Group[b];
   // The detector: the band's placement on its own input or its sidechain
@@ -2197,13 +2246,14 @@ function lp_spectral(b) local(g, lv, sh, sp, k, thr, ratio, range, over, y, want
       k += 1;
     );
   );
+  LP_TLT_N != LP_N ? (LP_TLT_N = LP_N; k = 0; loop(LP_NB, LP_TLT[k] = 3 * log(max(k * df, 20) / 1000) / log(2); k += 1));
   lmax = -150;
   k = 0;
   loop(LP_NB,
     sh[k] > 0.02 ? (
       lvl = g == 0 ? max(lv[k], lv[LP_ROWL + k]) : g == 1 ? lv[2 * LP_ROWL + k] : g == 2 ? lv[3 * LP_ROWL + k] :
             g == 3 ? lv[k] : lv[LP_ROWL + k];
-      tilt && !resm ? lvl += 3 * log(max(k * df, 20) / 1000) / log(2);
+      tilt && !resm ? lvl += LP_TLT[k];
       sh[k] > 0.5 ? lmax = max(lmax, lvl);
       resm ? (
         // The octave around the bin, less the bin's own main lobe (two bins either side), so a lone
@@ -2225,16 +2275,22 @@ function lp_spectral(b) local(g, lv, sh, sp, k, thr, ratio, range, over, y, want
   dens = min(max(Band_SpecDensity[b], 0), 100);
   wo = 2 ^ (-dens / 100 * 4.585);
   i0 = 2;
+  den = LP_DEN + b * LP_ROW;
+  key = wo + LP_N * 1000;
+  LP_KEYS[2 * b] != key ? (
+    LP_KEYS[2 * b] = key; k = i0;
+    loop(LP_NB - i0, den[k] = exp(-(log((k + 1) / k) / log(2)) / wo * 3); k += 1);
+  );
   v = 0; k = i0;
   loop(LP_NB - i0,
-    a = exp(-(log((k + 1) / k) / log(2)) / wo * 3);
+    a = den[k];
     v = range < 0 ? min(LP_TMP[k], v * a) : max(LP_TMP[k], v * a);
     LP_TMP[k] = v;
     k += 1;
   );
   v = 0; k = LP_NB - 1;
   loop(LP_NB - i0,
-    a = exp(-(log((k + 1) / k) / log(2)) / wo * 3);
+    a = den[k];
     v = range < 0 ? min(LP_TMP[k], v * a) : max(LP_TMP[k], v * a);
     LP_TMP[k] = v;
     k -= 1;
@@ -2245,10 +2301,27 @@ function lp_spectral(b) local(g, lv, sh, sp, k, thr, ratio, range, over, y, want
   rel_ms = Band_Dyn_Auto[b] ? 120 : Band_Dyn_Release[b];
   atk = 1 - exp(-hop_ms / max(att_ms, 0.1));
   rel = 1 - exp(-hop_ms / max(rel_ms, 1));
+  // ReEQ3 3.9 frequency-dependent times (after ZL Spectrum Equalizer's skew): each bin's attack and release
+  // are the set ones times (1 kHz / f)^0.25 and ^0.15, so the lows (whose cycles are long, and whose gain
+  // must move slowly not to modulate them) move slower and the highs faster. Same time at 1 kHz.
+  skw = Band_SpecSkew[b];
+  skw && LP_SK_N != LP_N ? (
+    LP_SK_N = LP_N; k = 0;
+    loop(LP_NB, f = min(max(k * df, 20), 20000); LP_SKA[k] = (1000 / f) ^ 0.25; LP_SKR[k] = (1000 / f) ^ 0.15; k += 1);
+  );
+  atr = LP_ATR + b * LP_ROW; rlr = LP_RLR + b * LP_ROW;
+  key = att_ms + rel_ms * 1000.7 + LP_N * 0.37 + hop_ms * 3.1 + skw * 0.5;
+  skw && LP_KEYS[2 * b + 1] != key ? (
+    LP_KEYS[2 * b + 1] = key; k = 0;
+    loop(LP_NB, atr[k] = 1 - exp(-hop_ms / max(att_ms * LP_SKA[k], 0.1)); rlr[k] = 1 - exp(-hop_ms / max(rel_ms * LP_SKR[k], 1)); k += 1);
+  );
   worst = 0;
   k = 0;
   loop(LP_NB,
     want = LP_TMP[k]; v = sp[k];
+    skw ? (
+      v += (abs(want) > abs(v) ? atr[k] : rlr[k]) * (want - v);
+    ) :
     v += (abs(want) > abs(v) ? atk : rel) * (want - v);
     sp[k] = v;
     abs(v * sh[k]) > abs(worst) ? worst = v * sh[k];
@@ -2256,6 +2329,179 @@ function lp_spectral(b) local(g, lv, sh, sp, k, thr, ratio, range, over, y, want
   );
   Band_Dyn_Gain[b] = worst;
 );
+
+/*
+ * ===================================================================================================
+ * ReEQ3 3.9: Natural Phase (after ZL Equalizer's Matched Phase)
+ * ===================================================================================================
+ *
+ * The bands run as in Zero Latency, and the FFT engine adds a short correction after them: per bin, the
+ * analogue prototype's response over the digital filter's, so the whole EQ has the analogue response in
+ * magnitude and in phase, also near Nyquist, where a minimum-phase digital filter must bend its phase to
+ * keep its magnitude (an analogue filter's response goes on above Nyquist; a digital one's folds). The
+ * digital filters are minimum phase, so their phase comes from their magnitude (by the real cepstrum);
+ * the prototypes' phase is exact. The correction fades in from about 190 Hz to 3 kHz (below that the
+ * digital filters already are the prototypes), so it stays short: a 512-sample frame at 44.1/48 kHz
+ * (1024 at 88.2/96, 2048 above), 16 ms of latency. Spectral bands still run in the engine, at the
+ * resolution's frame. Static settings only: a dynamic band is corrected at its static gain.
+ */
+function nat_alloc() (
+  NAT_NFMAX = 16384; NAT_NBMAX = NAT_NFMAX / 2 + 1;
+  NAT_D = MEMORY.alloc_memory(NUM_BANDS * NAT_NBMAX);   // ln |digital|, per band
+  NAT_A = MEMORY.alloc_memory(NUM_BANDS * NAT_NBMAX);   // ln |analogue|
+  NAT_P = MEMORY.alloc_memory(NUM_BANDS * NAT_NBMAX);   // arg analogue
+  NAT_SD = MEMORY.alloc_memory(NAT_NBMAX); NAT_SA = MEMORY.alloc_memory(NAT_NBMAX); NAT_SP = MEMORY.alloc_memory(NAT_NBMAX);
+  NAT_SIG = MEMORY.alloc_memory(NUM_BANDS * 8); memset(NAT_SIG, -1, NUM_BANDS * 8);
+  NAT_EL = MEMORY.alloc_memory(2 * (LP_LMAX + 1)); NAT_ER = MEMORY.alloc_memory(2 * (LP_LMAX + 1));
+  NAT_EM = MEMORY.alloc_memory(2 * (LP_LMAX + 1)); NAT_ES = MEMORY.alloc_memory(2 * (LP_LMAX + 1));
+  NAT_Elig = MEMORY.alloc_memory(NUM_BANDS); memset(NAT_Elig, 0, NUM_BANDS);
+  NAT_LastN = 0; NAT_Changed = 1;
+);
+
+// One band's three rows on the fine grid, from its design (its digital magnitude for the meters and its
+// analogue sections for drawing, in this instance)
+function nat_row(b) instance(filter) local(k, f, df, d, a, row, sc, t) (
+  sc = Scale / 100 * MixK;
+  t = Band_Type[b];
+  this.band_set_meter(t, Band_Frequency[b], Band_Gain[b] * sc, band_q_eff(b, Band_Gain[b] * sc), band_slope_eff(b));
+  filter.ri_prepare_visual();
+  df = srate / NAT_NF; row = b * NAT_NBMAX;
+  k = 0;
+  loop(NAT_NB,
+    f = max(k, 0.25) * df;
+    d = filter.ri_magnitude(f); a = filter.ivf_analog_magnitude(f);
+    NAT_D[row + k] = log(max(d, 0.0000001));
+    NAT_A[row + k] = log(max(a, 0.0000001));
+    NAT_P[row + k] = filter.ivf_analog_phase(f);
+    k += 1;
+  );
+);
+function nat_fill_band(b) (
+  b == 0 ? nat1.nat_row(0) :
+  b == 1 ? nat2.nat_row(1) :
+  b == 2 ? nat3.nat_row(2) :
+  b == 3 ? nat4.nat_row(3) :
+  b == 4 ? nat5.nat_row(4) :
+  b == 5 ? nat6.nat_row(5) :
+  b == 6 ? nat7.nat_row(6) :
+  b == 7 ? nat8.nat_row(7) :
+  b == 8 ? nat9.nat_row(8) :
+  b == 9 ? nat10.nat_row(9) :
+  b == 10 ? nat11.nat_row(10) :
+  b == 11 ? nat12.nat_row(11) :
+  b == 12 ? nat13.nat_row(12) :
+  b == 13 ? nat14.nat_row(13) :
+  b == 14 ? nat15.nat_row(14) :
+  nat16.nat_row(15);
+);
+
+// Sum the rows of the bands in a placement set (sel: 0 left, 1 right, 2 mid, 3 side) and make its
+// correction on the engine's bins, into out (complex). Returns 0 when no band is in it (out = 1).
+function nat_group(sel, out) local(b, g, n, k, row, buf, nf, sc, x, i, fr, d, ph, a, p, w, lc, pc, f, l0, l1) (
+  memset(NAT_SD, 0, NAT_NB); memset(NAT_SA, 0, NAT_NB); memset(NAT_SP, 0, NAT_NB);
+  n = 0; b = 0;
+  loop(NUM_BANDS,
+    g = Band_Group[b];
+    NAT_Elig[b] && (sel == 0 ? (g == 0 || g == 3) : sel == 1 ? (g == 0 || g == 4) : sel == 2 ? g == 1 : g == 2) ? (
+      row = b * NAT_NBMAX; k = 0;
+      loop(NAT_NB, NAT_SD[k] += NAT_D[row + k]; NAT_SA[k] += NAT_A[row + k]; NAT_SP[k] += NAT_P[row + k]; k += 1);
+      n += 1;
+    );
+    b += 1;
+  );
+  n ? (
+    // The minimum phase of the digital magnitude: fold the real cepstrum of ln |H| onto positive times
+    nf = NAT_NF; buf = LP_DBUF;
+    k = 0;
+    loop(NAT_NB, buf[2 * k] = NAT_SD[k]; buf[2 * k + 1] = 0; k > 0 && k < nf / 2 ? (buf[2 * (nf - k)] = NAT_SD[k]; buf[2 * (nf - k) + 1] = 0); k += 1);
+    fft_ipermute(buf, nf); ifft(buf, nf);
+    sc = 1 / nf;
+    buf[0] *= sc; buf[1] = 0; buf[nf] *= sc; buf[nf + 1] = 0;
+    k = 1; loop(nf / 2 - 1, buf[2 * k] *= 2 * sc; buf[2 * k + 1] = 0; k += 1);
+    memset(buf + nf + 2, 0, nf - 2);
+    fft(buf, nf); fft_permute(buf, nf);
+    // On the engine's bins: the prototype over the digital filter, faded in from 190 Hz to 3 kHz
+    l0 = log(190); l1 = log(3000);
+    k = 0;
+    loop(LP_NB,
+      f = k * srate / LP_N;
+      x = f / (srate / nf); i = min(floor(x), NAT_NB - 2); fr = x - i;
+      d = NAT_SD[i] + fr * (NAT_SD[i + 1] - NAT_SD[i]);
+      ph = buf[2 * i + 1] + fr * (buf[2 * i + 3] - buf[2 * i + 1]);
+      a = NAT_SA[i] + fr * (NAT_SA[i + 1] - NAT_SA[i]);
+      p = NAT_SP[i] + fr * (NAT_SP[i + 1] - NAT_SP[i]);
+      w = f <= 190 ? 0 : f >= 3000 ? 1 : (x = (log(f) - l0) / (l1 - l0); x * x * (3 - 2 * x));
+      pc = p - NAT_SIGN * ph; pc -= 2 * $pi * floor((pc + $pi) / (2 * $pi));
+      lc = min(max(w * (a - d), -4.6), 4.6); pc *= w;
+      out[2 * k] = exp(lc) * cos(pc); out[2 * k + 1] = exp(lc) * sin(pc);
+      k += 1;
+    );
+    out[1] = 0; out[2 * LP_L + 1] = 0;
+  ) : (
+    k = 0; loop(LP_NB, out[2 * k] = 1; out[2 * k + 1] = 0; k += 1);
+  );
+  n;
+);
+
+// Per block in Natural Phase: rows for bands whose design changed, and the corrections when any did
+function nat_update() local(b, sig, t, on, sc, changed, nl, nr, nm, ns, k) (
+  sc = Scale / 100 * MixK;
+  NAT_NF = srate > 64000 ? 16384 : 8192; NAT_NB = NAT_NF / 2 + 1;
+  changed = NAT_Changed || LP_N != NAT_LastN;
+  b = 0;
+  loop(NUM_BANDS,
+    t = Band_Type[b];
+    // Corrected: enabled bands that run as filters (not in the engine), all but all passes
+    on = Band_Enabled[b] == BAND_STATE_ENABLED && !LP_Band[b] && t != FILTER_ALL_PASS;
+    sig = b * 8;
+    on && (NAT_SIG[sig] != t || NAT_SIG[sig + 1] != Band_Frequency[b] || NAT_SIG[sig + 2] != Band_Gain[b] * sc ||
+           NAT_SIG[sig + 3] != Band_Q[b] || NAT_SIG[sig + 4] != band_slope_eff(b) || NAT_SIG[sig + 5] != NAT_NF ||
+           NAT_SIG[sig + 6] != MixK || NAT_SIG[sig + 7] != Band_Group[b]) ? (
+      NAT_SIG[sig] = t; NAT_SIG[sig + 1] = Band_Frequency[b]; NAT_SIG[sig + 2] = Band_Gain[b] * sc;
+      NAT_SIG[sig + 3] = Band_Q[b]; NAT_SIG[sig + 4] = band_slope_eff(b); NAT_SIG[sig + 5] = NAT_NF;
+      NAT_SIG[sig + 6] = MixK; NAT_SIG[sig + 7] = Band_Group[b];
+      nat_fill_band(b); changed = 1;
+    );
+    on != NAT_Elig[b] ? (NAT_Elig[b] = on; changed = 1; !on ? NAT_SIG[sig] = -1);
+    b += 1;
+  );
+  changed ? (
+    NAT_Changed = 0; NAT_LastN = LP_N;
+    nl = nat_group(0, NAT_EL);
+    nr = 0; b = 0; loop(NUM_BANDS, NAT_Elig[b] && Band_Group[b] == 4 ? nr = 1; NAT_Elig[b] && Band_Group[b] == 3 ? nr = 1; b += 1);
+    nr ? nat_group(1, NAT_ER) : memcpy(NAT_ER, NAT_EL, 2 * LP_NB);
+    nm = nat_group(2, NAT_EM); ns = nat_group(3, NAT_ES);
+    NAT_MSX = nm || ns;
+    LP_Changed = 1;
+  );
+);
+
+// After the bands' rows are multiplied into the response matrix: times the correction (left and right
+// diagonal, after mid and side), complex from then on
+function nat_apply() local(k, h, cmr, cmi, csr, csi, ar, ai, cr, ci, lar, lai, lcr, lci, rar, rai, rcr, rci, m11, m12, m21, m22) (
+  LP_Nat ? (
+    k = 0;
+    loop(LP_NB,
+      h = 2 * k;
+      cmr = NAT_EM[h]; cmi = NAT_EM[h + 1]; csr = NAT_ES[h]; csi = NAT_ES[h + 1];
+      ar = (cmr + csr) * 0.5; ai = (cmi + csi) * 0.5; cr = (cmr - csr) * 0.5; ci = (cmi - csi) * 0.5;
+      // [[CL a, CL c], [CR c, CR a]]
+      lar = NAT_EL[h] * ar - NAT_EL[h + 1] * ai; lai = NAT_EL[h] * ai + NAT_EL[h + 1] * ar;
+      lcr = NAT_EL[h] * cr - NAT_EL[h + 1] * ci; lci = NAT_EL[h] * ci + NAT_EL[h + 1] * cr;
+      rar = NAT_ER[h] * ar - NAT_ER[h + 1] * ai; rai = NAT_ER[h] * ai + NAT_ER[h + 1] * ar;
+      rcr = NAT_ER[h] * cr - NAT_ER[h + 1] * ci; rci = NAT_ER[h] * ci + NAT_ER[h + 1] * cr;
+      m11 = LP_M11[k]; m12 = LP_M12[k]; m21 = LP_M21[k]; m22 = LP_M22[k];
+      LP_M11[k] = m11 * lar + m12 * rcr; LP_M11I[k] = m11 * lai + m12 * rci;
+      LP_M12[k] = m11 * lcr + m12 * rar; LP_M12I[k] = m11 * lci + m12 * rai;
+      LP_M21[k] = m21 * lar + m22 * rcr; LP_M21I[k] = m21 * lai + m22 * rci;
+      LP_M22[k] = m21 * lcr + m22 * rar; LP_M22I[k] = m21 * lci + m22 * rai;
+      k += 1;
+    );
+    LP_CPLX = 1;
+    NAT_MSX ? LP_CROSS = 1;
+  ) : LP_CPLX = 0;
+);
+
 
 /*
  * Once per frame, before the filter is applied: dynamic bands follow their gain, spectral bands work
@@ -2275,8 +2521,9 @@ function lp_frame_dynamics() local(b, g, changed) (
     );
     b += 1;
   );
-  changed ? (lp_build(); lp_design_full());
+  changed ? (lp_build(); nat_apply(); lp_design_full());
 );
+
 
 /*
  * ===================================================================================================
@@ -2884,6 +3131,7 @@ init_rate != srate ? (
   Band_SpecTilt = MEMORY.alloc_memory(NUM_BANDS);
   // ReEQ3 3.8: spectral Resonance mode, linear phase per band (Mixed), brickwall cuts
   Band_SpecMode = MEMORY.alloc_memory(NUM_BANDS);
+  Band_SpecSkew = MEMORY.alloc_memory(NUM_BANDS);
   Band_Lin = MEMORY.alloc_memory(NUM_BANDS);
   Band_Brick = MEMORY.alloc_memory(NUM_BANDS);
   // Auto threshold: the long-term level each band's detector follows (not saved)
@@ -3203,51 +3451,67 @@ compact_width = 0;
   af_i=0;loop(16,AF_Curves[af_i*AF_CurveSlots]=0;af_i+=1;);
   ef_tables_init(AF_Bank,AF_Notch);wf_tables_init(AF_Wide);
   band1.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+0*AF_CurveSlots,0,1);
+  band1.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,0,1);
   gfx_band1.filter.ri_bind(MEMORY.alloc_memory(508),-1,0,2);
   ag_band1.filter.ri_bind(MEMORY.alloc_memory(508),-1,0,0);
   band2.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+1*AF_CurveSlots,1,1);
+  band2.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,1,1);
   gfx_band2.filter.ri_bind(MEMORY.alloc_memory(508),-1,1,2);
   ag_band2.filter.ri_bind(MEMORY.alloc_memory(508),-1,1,0);
   band3.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+2*AF_CurveSlots,2,1);
+  band3.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,2,1);
   gfx_band3.filter.ri_bind(MEMORY.alloc_memory(508),-1,2,2);
   ag_band3.filter.ri_bind(MEMORY.alloc_memory(508),-1,2,0);
   band4.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+3*AF_CurveSlots,3,1);
+  band4.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,3,1);
   gfx_band4.filter.ri_bind(MEMORY.alloc_memory(508),-1,3,2);
   ag_band4.filter.ri_bind(MEMORY.alloc_memory(508),-1,3,0);
   band5.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+4*AF_CurveSlots,4,1);
+  band5.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,4,1);
   gfx_band5.filter.ri_bind(MEMORY.alloc_memory(508),-1,4,2);
   ag_band5.filter.ri_bind(MEMORY.alloc_memory(508),-1,4,0);
   band6.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+5*AF_CurveSlots,5,1);
+  band6.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,5,1);
   gfx_band6.filter.ri_bind(MEMORY.alloc_memory(508),-1,5,2);
   ag_band6.filter.ri_bind(MEMORY.alloc_memory(508),-1,5,0);
   band7.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+6*AF_CurveSlots,6,1);
+  band7.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,6,1);
   gfx_band7.filter.ri_bind(MEMORY.alloc_memory(508),-1,6,2);
   ag_band7.filter.ri_bind(MEMORY.alloc_memory(508),-1,6,0);
   band8.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+7*AF_CurveSlots,7,1);
+  band8.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,7,1);
   gfx_band8.filter.ri_bind(MEMORY.alloc_memory(508),-1,7,2);
   ag_band8.filter.ri_bind(MEMORY.alloc_memory(508),-1,7,0);
   band9.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+8*AF_CurveSlots,8,1);
+  band9.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,8,1);
   gfx_band9.filter.ri_bind(MEMORY.alloc_memory(508),-1,8,2);
   ag_band9.filter.ri_bind(MEMORY.alloc_memory(508),-1,8,0);
   band10.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+9*AF_CurveSlots,9,1);
+  band10.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,9,1);
   gfx_band10.filter.ri_bind(MEMORY.alloc_memory(508),-1,9,2);
   ag_band10.filter.ri_bind(MEMORY.alloc_memory(508),-1,9,0);
   band11.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+10*AF_CurveSlots,10,1);
+  band11.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,10,1);
   gfx_band11.filter.ri_bind(MEMORY.alloc_memory(508),-1,10,2);
   ag_band11.filter.ri_bind(MEMORY.alloc_memory(508),-1,10,0);
   band12.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+11*AF_CurveSlots,11,1);
+  band12.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,11,1);
   gfx_band12.filter.ri_bind(MEMORY.alloc_memory(508),-1,11,2);
   ag_band12.filter.ri_bind(MEMORY.alloc_memory(508),-1,11,0);
   band13.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+12*AF_CurveSlots,12,1);
+  band13.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,12,1);
   gfx_band13.filter.ri_bind(MEMORY.alloc_memory(508),-1,12,2);
   ag_band13.filter.ri_bind(MEMORY.alloc_memory(508),-1,12,0);
   band14.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+13*AF_CurveSlots,13,1);
+  band14.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,13,1);
   gfx_band14.filter.ri_bind(MEMORY.alloc_memory(508),-1,13,2);
   ag_band14.filter.ri_bind(MEMORY.alloc_memory(508),-1,13,0);
   band15.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+14*AF_CurveSlots,14,1);
+  band15.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,14,1);
   gfx_band15.filter.ri_bind(MEMORY.alloc_memory(508),-1,14,2);
   ag_band15.filter.ri_bind(MEMORY.alloc_memory(508),-1,14,0);
   band16.filter.ri_bind(MEMORY.alloc_memory(508),AF_Curves+15*AF_CurveSlots,15,1);
+  band16.pfilt.ri_bind(MEMORY.alloc_memory(508),-1,15,1);
   gfx_band16.filter.ri_bind(MEMORY.alloc_memory(508),-1,15,2);
   ag_band16.filter.ri_bind(MEMORY.alloc_memory(508),-1,15,0);
   dyn_curve.filter.ri_bind(MEMORY.alloc_memory(508),-1,0,2);
@@ -3270,6 +3534,22 @@ compact_width = 0;
   lpb14.filter.ri_bind(MEMORY.alloc_memory(508),-1,13,2);
   lpb15.filter.ri_bind(MEMORY.alloc_memory(508),-1,14,2);
   lpb16.filter.ri_bind(MEMORY.alloc_memory(508),-1,15,2);
+  nat1.filter.ri_bind(MEMORY.alloc_memory(508),-1,0,0);
+  nat2.filter.ri_bind(MEMORY.alloc_memory(508),-1,1,0);
+  nat3.filter.ri_bind(MEMORY.alloc_memory(508),-1,2,0);
+  nat4.filter.ri_bind(MEMORY.alloc_memory(508),-1,3,0);
+  nat5.filter.ri_bind(MEMORY.alloc_memory(508),-1,4,0);
+  nat6.filter.ri_bind(MEMORY.alloc_memory(508),-1,5,0);
+  nat7.filter.ri_bind(MEMORY.alloc_memory(508),-1,6,0);
+  nat8.filter.ri_bind(MEMORY.alloc_memory(508),-1,7,0);
+  nat9.filter.ri_bind(MEMORY.alloc_memory(508),-1,8,0);
+  nat10.filter.ri_bind(MEMORY.alloc_memory(508),-1,9,0);
+  nat11.filter.ri_bind(MEMORY.alloc_memory(508),-1,10,0);
+  nat12.filter.ri_bind(MEMORY.alloc_memory(508),-1,11,0);
+  nat13.filter.ri_bind(MEMORY.alloc_memory(508),-1,12,0);
+  nat14.filter.ri_bind(MEMORY.alloc_memory(508),-1,13,0);
+  nat15.filter.ri_bind(MEMORY.alloc_memory(508),-1,14,0);
+  nat16.filter.ri_bind(MEMORY.alloc_memory(508),-1,15,0);
   LP_Band = MEMORY.alloc_memory(NUM_BANDS); memset(LP_Band, 0, NUM_BANDS);
   LP_Spec = MEMORY.alloc_memory(NUM_BANDS); memset(LP_Spec, 0, NUM_BANDS);
   LP_DynB = MEMORY.alloc_memory(NUM_BANDS); memset(LP_DynB, 0, NUM_BANDS);
@@ -3282,11 +3562,20 @@ compact_width = 0;
   // The engine's memory (16384-sample frames at most), then its per-band rows
   LP_LMAX = 16384; LP_ROW = LP_LMAX + 1;
   MEMORY.index = lp_alloc(MEMORY.index, LP_LMAX);
+  nat_alloc(); NAT_SIGN = 1;
   LP_BMAG = MEMORY.alloc_memory(NUM_BANDS * LP_ROW);
   LP_BSHAPE = MEMORY.alloc_memory(NUM_BANDS * LP_ROW);
   LP_SPG = MEMORY.alloc_memory(NUM_BANDS * LP_ROW); memset(LP_SPG, 0, NUM_BANDS * LP_ROW);
   LP_TMP = MEMORY.alloc_memory(LP_ROW);
   LP_RPS = MEMORY.alloc_memory(LP_ROW + 1);
+  // ReEQ3 3.9: per-bin time scales for frequency-dependent attack and release (made for each frame size)
+  LP_SKA = MEMORY.alloc_memory(LP_ROW); LP_SKR = MEMORY.alloc_memory(LP_ROW); LP_SK_N = 0;
+  // ReEQ3 3.9: per band, rows of what lp_spectral used to work out with exp() for every bin of every frame:
+  // the density's decay per bin and the attack and release coefficients (made again when their settings
+  // or the frame change), and the tilt per bin
+  LP_DEN = MEMORY.alloc_memory(NUM_BANDS * LP_ROW); LP_ATR = MEMORY.alloc_memory(NUM_BANDS * LP_ROW);
+  LP_RLR = MEMORY.alloc_memory(NUM_BANDS * LP_ROW); LP_TLT = MEMORY.alloc_memory(LP_ROW); LP_TLT_N = 0;
+  LP_KEYS = MEMORY.alloc_memory(NUM_BANDS * 2); memset(LP_KEYS, -1, NUM_BANDS * 2);
   LP_On = 0; LP_L_Live = 0;
 
   // Shared spectra: the FFT work area inside one 65536-word block, rings, the measured points
@@ -3322,7 +3611,10 @@ compact_width = 0;
   bp_k = 1 / (0.02 * srate);
   OS_Live = -1; MixK = min(max(Mix_Value, 0), 100) / 100;
   NE_AAG = MEMORY.alloc_memory(16384); NE_AAF = MEMORY.alloc_memory(16384); ne_aa_setup();
+  NE_ATN = 32768; NE_AT = MEMORY.alloc_memory(NE_ATN); NE_ATI = (NE_ATN - 1) / (2 * NE_AAV);
+  ne_at_i = 0; loop(NE_ATN, NE_AT[ne_at_i] = ne_amp(ne_at_i / NE_ATI - NE_AAV); ne_at_i += 1);
   ADAA_On = 1;
+  Dyn_Par = 1; // ReEQ3 3.9: dynamic bells and shelves in parallel form (0: the old gliding sections, for comparison)
   tx_setup(srate); ne_setup(srate); tx0.tx_reset(); tx1.tx_reset(); ne0.ne_reset(); ne1.ne_reset(); nemk.eu = nemk.ec = 0; nemk.gm = 1;
   // Luftikus mode
   MEMORY.index = lf_alloc(MEMORY.index);
@@ -3351,6 +3643,7 @@ compact_width = 0;
   EXT_CC = MEMORY.alloc_memory(16384); EXT_CT = MEMORY.alloc_memory(16384); EXT_LAST = MEMORY.alloc_memory(EXT_MAX);
   // The phase curves: per placement (and the selected band), a value every other pixel column
   PH_BUF = MEMORY.alloc_memory(6 * 8192);
+  GC_ROWS = MEMORY.alloc_memory(16 * 16384); // ReEQ3 3.9: each band's drawn response per column
   // ReEQ3 stereo scope: the output's last SC_N samples per channel (a power of two)
   SC_N = 4096;
   SC_L = MEMORY.alloc_memory(SC_N); SC_R = MEMORY.alloc_memory(SC_N);
@@ -3390,6 +3683,7 @@ compact_width = 0;
 Grab_Band = -1;
 
 @slider
+Gfx_PV += 1;
 
 // The Quality slider (Eco/HQ oversampling) is no longer used: the filters
 // match the analogue curve up to Nyquist without oversampling. It stays so
@@ -3445,6 +3739,7 @@ sliders_to_filters();
 update_state();
 
 @serialize
+Gfx_PV += 1;
 
 file_avail(handle) >= 0 ? (
   // Read mode
@@ -3542,6 +3837,8 @@ file_avail(handle) >= 0 ? (
         file_mem(0, Band_SpecMode, NUM_BANDS); file_mem(0, Band_Lin, NUM_BANDS); file_mem(0, Band_Brick, NUM_BANDS);
         file_var(0, AG_Mode); file_var(0, ADAA_On);
       ) : (memset(Band_SpecMode, 0, NUM_BANDS); memset(Band_Lin, 0, NUM_BANDS); memset(Band_Brick, 0, NUM_BANDS); AG_Mode = 0; ADAA_On = 0);
+      // Frequency-dependent spectral times, from 125 (off in older projects, so they sound as they did)
+      version >= 125 ? file_mem(0, Band_SpecSkew, NUM_BANDS) : memset(Band_SpecSkew, 0, NUM_BANDS);
       Cl_Speed = min(max(floor(Cl_Speed + 0.5), 0), 2);
     ) : (
       band = 0;
@@ -3579,7 +3876,7 @@ file_avail(handle) >= 0 ? (
   // Write mode
   // The version number should reflect the ReEQ version when the file
   // format changed.
-  version = 124;
+  version = 125;
 
   file_var(0, version);
   file_var(0, NUM_BANDS);
@@ -3623,6 +3920,7 @@ file_avail(handle) >= 0 ? (
   file_var(0, Ceiling_Value); file_var(0, Floor_Value); file_var(0, Cl_Speed);
   file_mem(0, Band_SpecMode, NUM_BANDS); file_mem(0, Band_Lin, NUM_BANDS); file_mem(0, Band_Brick, NUM_BANDS);
   file_var(0, AG_Mode); file_var(0, ADAA_On);
+  file_mem(0, Band_SpecSkew, NUM_BANDS);
 );
 
 flag_filter_update_all();
@@ -3632,6 +3930,8 @@ update_state();
 filters_to_sliders();
 
 @block
+// ReEQ3 3.9: the time signal last came through (the meters' peaks since the last drawn frame), for @gfx
+max(max(in_pk0, in_pk1), max(out_pk0, out_pk1)) > 0.00003 ? Gfx_SigT = time_precise();
 
 // Get array accessed variables per block to make access faster
 // in @sample section
@@ -3696,6 +3996,9 @@ Dyn_Active15 = Band_Dyn_On[15] && Band_Enabled[15] == BAND_STATE_ENABLED && band
 LP_All = Proc_Mode == 1;
 // ReEQ3 3.8 Mixed: the bands marked LIN go to the linear phase engine, the others stay minimum phase
 LP_Mixed = Proc_Mode == 2;
+// ReEQ3 3.9 Natural Phase: the engine always runs (the correction), with only the spectral bands in it
+LP_Nat = Proc_Mode == 3;
+LP_Nat != LP_NatLive ? (LP_NatLive = LP_Nat; NAT_Changed = 1; LP_Changed = 1);
 lp_any = 0; LP_WANT_LEVELS = 0; LP_WANT_SC = 0; LP_DynAny = 0;
 lp_b = 0;
 loop(NUM_BANDS,
@@ -3716,6 +4019,8 @@ loop(NUM_BANDS,
   lp_b += 1;
 );
 lp_want_l = min(2048 * 2 ^ LP_Res * (srate > 64000 ? 2 : 1), LP_LMAX);
+LP_Nat && !lp_any ? lp_want_l = 512 * (srate > 50000 ? 2 : 1) * (srate > 100000 ? 2 : 1);
+LP_Nat ? lp_any = 1;
 LP_On_New = lp_any;
 LP_On_New && (!LP_On || lp_want_l != LP_L_Live) ? (
   LP_L_Live = lp_want_l;
@@ -3734,7 +4039,8 @@ LP_On ? (
     );
     lp_b += 1;
   );
-  LP_Changed ? (LP_Changed = 0; lp_build(); lp_design_full());
+  LP_Nat ? nat_update();
+  LP_Changed ? (LP_Changed = 0; lp_build(); nat_apply(); lp_design_full());
 );
 
 // Lookahead: the bands hear the input la_len samples late, so the detectors (undelayed) hear ahead of
@@ -3763,51 +4069,67 @@ Dyn_Active_Listen = Dyn_Listen >= 0 && Band_Dyn_On[Dyn_Listen] && Band_Enabled[D
 Band_Process0 = band1.filter.nrun>0 || !band1.filter.ri_resting();
 LP_Band[0] ? Band_Process0 = 0;
 AF_Quick0=Band_Group[0]===0?band1.filter.ri_fast_kind():0;
+Dyn_Par0 = Dyn_Active0 && !LP_Band[0] && band1.dpar && (band1.pfilt.nrun > 0 || !band1.pfilt.ri_resting());
 Band_Process1 = band2.filter.nrun>0 || !band2.filter.ri_resting();
 LP_Band[1] ? Band_Process1 = 0;
 AF_Quick1=Band_Group[1]===0?band2.filter.ri_fast_kind():0;
+Dyn_Par1 = Dyn_Active1 && !LP_Band[1] && band2.dpar && (band2.pfilt.nrun > 0 || !band2.pfilt.ri_resting());
 Band_Process2 = band3.filter.nrun>0 || !band3.filter.ri_resting();
 LP_Band[2] ? Band_Process2 = 0;
 AF_Quick2=Band_Group[2]===0?band3.filter.ri_fast_kind():0;
+Dyn_Par2 = Dyn_Active2 && !LP_Band[2] && band3.dpar && (band3.pfilt.nrun > 0 || !band3.pfilt.ri_resting());
 Band_Process3 = band4.filter.nrun>0 || !band4.filter.ri_resting();
 LP_Band[3] ? Band_Process3 = 0;
 AF_Quick3=Band_Group[3]===0?band4.filter.ri_fast_kind():0;
+Dyn_Par3 = Dyn_Active3 && !LP_Band[3] && band4.dpar && (band4.pfilt.nrun > 0 || !band4.pfilt.ri_resting());
 Band_Process4 = band5.filter.nrun>0 || !band5.filter.ri_resting();
 LP_Band[4] ? Band_Process4 = 0;
 AF_Quick4=Band_Group[4]===0?band5.filter.ri_fast_kind():0;
+Dyn_Par4 = Dyn_Active4 && !LP_Band[4] && band5.dpar && (band5.pfilt.nrun > 0 || !band5.pfilt.ri_resting());
 Band_Process5 = band6.filter.nrun>0 || !band6.filter.ri_resting();
 LP_Band[5] ? Band_Process5 = 0;
 AF_Quick5=Band_Group[5]===0?band6.filter.ri_fast_kind():0;
+Dyn_Par5 = Dyn_Active5 && !LP_Band[5] && band6.dpar && (band6.pfilt.nrun > 0 || !band6.pfilt.ri_resting());
 Band_Process6 = band7.filter.nrun>0 || !band7.filter.ri_resting();
 LP_Band[6] ? Band_Process6 = 0;
 AF_Quick6=Band_Group[6]===0?band7.filter.ri_fast_kind():0;
+Dyn_Par6 = Dyn_Active6 && !LP_Band[6] && band7.dpar && (band7.pfilt.nrun > 0 || !band7.pfilt.ri_resting());
 Band_Process7 = band8.filter.nrun>0 || !band8.filter.ri_resting();
 LP_Band[7] ? Band_Process7 = 0;
 AF_Quick7=Band_Group[7]===0?band8.filter.ri_fast_kind():0;
+Dyn_Par7 = Dyn_Active7 && !LP_Band[7] && band8.dpar && (band8.pfilt.nrun > 0 || !band8.pfilt.ri_resting());
 Band_Process8 = band9.filter.nrun>0 || !band9.filter.ri_resting();
 LP_Band[8] ? Band_Process8 = 0;
 AF_Quick8=Band_Group[8]===0?band9.filter.ri_fast_kind():0;
+Dyn_Par8 = Dyn_Active8 && !LP_Band[8] && band9.dpar && (band9.pfilt.nrun > 0 || !band9.pfilt.ri_resting());
 Band_Process9 = band10.filter.nrun>0 || !band10.filter.ri_resting();
 LP_Band[9] ? Band_Process9 = 0;
 AF_Quick9=Band_Group[9]===0?band10.filter.ri_fast_kind():0;
+Dyn_Par9 = Dyn_Active9 && !LP_Band[9] && band10.dpar && (band10.pfilt.nrun > 0 || !band10.pfilt.ri_resting());
 Band_Process10 = band11.filter.nrun>0 || !band11.filter.ri_resting();
 LP_Band[10] ? Band_Process10 = 0;
 AF_Quick10=Band_Group[10]===0?band11.filter.ri_fast_kind():0;
+Dyn_Par10 = Dyn_Active10 && !LP_Band[10] && band11.dpar && (band11.pfilt.nrun > 0 || !band11.pfilt.ri_resting());
 Band_Process11 = band12.filter.nrun>0 || !band12.filter.ri_resting();
 LP_Band[11] ? Band_Process11 = 0;
 AF_Quick11=Band_Group[11]===0?band12.filter.ri_fast_kind():0;
+Dyn_Par11 = Dyn_Active11 && !LP_Band[11] && band12.dpar && (band12.pfilt.nrun > 0 || !band12.pfilt.ri_resting());
 Band_Process12 = band13.filter.nrun>0 || !band13.filter.ri_resting();
 LP_Band[12] ? Band_Process12 = 0;
 AF_Quick12=Band_Group[12]===0?band13.filter.ri_fast_kind():0;
+Dyn_Par12 = Dyn_Active12 && !LP_Band[12] && band13.dpar && (band13.pfilt.nrun > 0 || !band13.pfilt.ri_resting());
 Band_Process13 = band14.filter.nrun>0 || !band14.filter.ri_resting();
 LP_Band[13] ? Band_Process13 = 0;
 AF_Quick13=Band_Group[13]===0?band14.filter.ri_fast_kind():0;
+Dyn_Par13 = Dyn_Active13 && !LP_Band[13] && band14.dpar && (band14.pfilt.nrun > 0 || !band14.pfilt.ri_resting());
 Band_Process14 = band15.filter.nrun>0 || !band15.filter.ri_resting();
 LP_Band[14] ? Band_Process14 = 0;
 AF_Quick14=Band_Group[14]===0?band15.filter.ri_fast_kind():0;
+Dyn_Par14 = Dyn_Active14 && !LP_Band[14] && band15.dpar && (band15.pfilt.nrun > 0 || !band15.pfilt.ri_resting());
 Band_Process15 = band16.filter.nrun>0 || !band16.filter.ri_resting();
 LP_Band[15] ? Band_Process15 = 0;
 AF_Quick15=Band_Group[15]===0?band16.filter.ri_fast_kind():0;
+Dyn_Par15 = Dyn_Active15 && !LP_Band[15] && band16.dpar && (band16.pfilt.nrun > 0 || !band16.pfilt.ri_resting());
 
 Band_Group0 = Band_Group[0];
 Band_Group1 = Band_Group[1];
@@ -3976,6 +4298,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par0 ? band1.band_par(Band_Group0);
   Band_Process1 ? (AF_Quick1?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick1===1?band2.filter.s1.ip_unity3(af_io):AF_Quick1===2?band2.filter.s1.ip_zero3(af_io):
@@ -3993,6 +4316,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par1 ? band2.band_par(Band_Group1);
   Band_Process2 ? (AF_Quick2?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick2===1?band3.filter.s1.ip_unity3(af_io):AF_Quick2===2?band3.filter.s1.ip_zero3(af_io):
@@ -4010,6 +4334,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par2 ? band3.band_par(Band_Group2);
   Band_Process3 ? (AF_Quick3?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick3===1?band4.filter.s1.ip_unity3(af_io):AF_Quick3===2?band4.filter.s1.ip_zero3(af_io):
@@ -4027,6 +4352,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par3 ? band4.band_par(Band_Group3);
   Band_Process4 ? (AF_Quick4?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick4===1?band5.filter.s1.ip_unity3(af_io):AF_Quick4===2?band5.filter.s1.ip_zero3(af_io):
@@ -4044,6 +4370,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par4 ? band5.band_par(Band_Group4);
   Band_Process5 ? (AF_Quick5?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick5===1?band6.filter.s1.ip_unity3(af_io):AF_Quick5===2?band6.filter.s1.ip_zero3(af_io):
@@ -4061,6 +4388,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par5 ? band6.band_par(Band_Group5);
   Band_Process6 ? (AF_Quick6?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick6===1?band7.filter.s1.ip_unity3(af_io):AF_Quick6===2?band7.filter.s1.ip_zero3(af_io):
@@ -4078,6 +4406,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par6 ? band7.band_par(Band_Group6);
   Band_Process7 ? (AF_Quick7?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick7===1?band8.filter.s1.ip_unity3(af_io):AF_Quick7===2?band8.filter.s1.ip_zero3(af_io):
@@ -4095,6 +4424,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par7 ? band8.band_par(Band_Group7);
   Band_Process8 ? (AF_Quick8?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick8===1?band9.filter.s1.ip_unity3(af_io):AF_Quick8===2?band9.filter.s1.ip_zero3(af_io):
@@ -4112,6 +4442,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par8 ? band9.band_par(Band_Group8);
   Band_Process9 ? (AF_Quick9?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick9===1?band10.filter.s1.ip_unity3(af_io):AF_Quick9===2?band10.filter.s1.ip_zero3(af_io):
@@ -4129,6 +4460,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par9 ? band10.band_par(Band_Group9);
   Band_Process10 ? (AF_Quick10?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick10===1?band11.filter.s1.ip_unity3(af_io):AF_Quick10===2?band11.filter.s1.ip_zero3(af_io):
@@ -4146,6 +4478,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par10 ? band11.band_par(Band_Group10);
   Band_Process11 ? (AF_Quick11?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick11===1?band12.filter.s1.ip_unity3(af_io):AF_Quick11===2?band12.filter.s1.ip_zero3(af_io):
@@ -4163,6 +4496,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par11 ? band12.band_par(Band_Group11);
   Band_Process12 ? (AF_Quick12?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick12===1?band13.filter.s1.ip_unity3(af_io):AF_Quick12===2?band13.filter.s1.ip_zero3(af_io):
@@ -4180,6 +4514,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par12 ? band13.band_par(Band_Group12);
   Band_Process13 ? (AF_Quick13?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick13===1?band14.filter.s1.ip_unity3(af_io):AF_Quick13===2?band14.filter.s1.ip_zero3(af_io):
@@ -4197,6 +4532,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par13 ? band14.band_par(Band_Group13);
   Band_Process14 ? (AF_Quick14?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick14===1?band15.filter.s1.ip_unity3(af_io):AF_Quick14===2?band15.filter.s1.ip_zero3(af_io):
@@ -4214,6 +4550,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par14 ? band15.band_par(Band_Group14);
   Band_Process15 ? (AF_Quick15?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick15===1?band16.filter.s1.ip_unity3(af_io):AF_Quick15===2?band16.filter.s1.ip_zero3(af_io):
@@ -4231,6 +4568,7 @@ Listen_Process ? listen_filter.ivf_tick();
       group!==4?spl0=af_io.l;group!==3?spl1=af_io.r;
     );
   ););
+  Dyn_Par15 ? band16.band_par(Band_Group15);
 
 ) : (
   // Listen/Solo mode
@@ -5816,14 +6154,26 @@ function draw_filter_bands()
               tx0>lx0 ? (
                 yc = (y0 + y1) * 0.5 + (HIDPI ? 2 : 1);
                 fh = midp - yc;
+                // ReEQ3 3.9: the fade as a few flat steps (rectangles), which the cached layer keeps exactly
+                // (a gradient's coverage does not survive an offscreen image), one step per 10 pixels at most 6
                 fh >= 1 ? (
                   // Boost, the curve is above the line
-                  gfx_gradrect(lx0, yc, tx0 - lx0, fh, Band_Red[band], Band_Green[band], Band_Blue[band], FILL_ALPHA_CURVE,
-                    0, 0, 0, 0, 0, 0, 0, (FILL_ALPHA_LINE - FILL_ALPHA_CURVE) / fh);
+                  gs_n = min(max(ceil(fh / (10 * ui_pt(1))), 1), 6); gs_i = 0;
+                  loop(gs_n,
+                    gfx_a = FILL_ALPHA_CURVE + (FILL_ALPHA_LINE - FILL_ALPHA_CURVE) * (gs_i + 0.5) / gs_n;
+                    gs_y0 = floor(yc + fh * gs_i / gs_n); gs_y1 = floor(yc + fh * (gs_i + 1) / gs_n);
+                    gfx_rect(lx0, gs_y0, tx0 - lx0, gs_y1 - gs_y0);
+                    gs_i += 1;
+                  );
                 ) : fh <= -1 ? (
                   // Cut, the curve is below the line
-                  gfx_gradrect(lx0, midp, tx0 - lx0, -fh, Band_Red[band], Band_Green[band], Band_Blue[band], FILL_ALPHA_LINE,
-                    0, 0, 0, 0, 0, 0, 0, (FILL_ALPHA_CURVE - FILL_ALPHA_LINE) / -fh);
+                  gs_n = min(max(ceil(-fh / (10 * ui_pt(1))), 1), 6); gs_i = 0;
+                  loop(gs_n,
+                    gfx_a = FILL_ALPHA_LINE + (FILL_ALPHA_CURVE - FILL_ALPHA_LINE) * (gs_i + 0.5) / gs_n;
+                    gs_y0 = floor(midp - fh * gs_i / gs_n); gs_y1 = floor(midp - fh * (gs_i + 1) / gs_n);
+                    gfx_rect(lx0, gs_y0, tx0 - lx0, gs_y1 - gs_y0);
+                    gs_i += 1;
+                  );
                 );
               );
             );
@@ -5938,6 +6288,43 @@ function draw_phase() local(s, n, g, b, i, xf, f, ph, mx, rng, cnt, v, bottom, x
   );
 );
 
+/*
+ * ReEQ3 3.9: each band's drawn response in dB per pixel column, worked out when any band's drawn shape (or the
+ * width) changed; the response curves sum these instead of evaluating every band at every column each frame
+ */
+function band_vis_mag(b, f) (
+    b == 0 ? gfx_band1.filter.ivf_analog_magnitude(f) :
+    b == 1 ? gfx_band2.filter.ivf_analog_magnitude(f) :
+    b == 2 ? gfx_band3.filter.ivf_analog_magnitude(f) :
+    b == 3 ? gfx_band4.filter.ivf_analog_magnitude(f) :
+    b == 4 ? gfx_band5.filter.ivf_analog_magnitude(f) :
+    b == 5 ? gfx_band6.filter.ivf_analog_magnitude(f) :
+    b == 6 ? gfx_band7.filter.ivf_analog_magnitude(f) :
+    b == 7 ? gfx_band8.filter.ivf_analog_magnitude(f) :
+    b == 8 ? gfx_band9.filter.ivf_analog_magnitude(f) :
+    b == 9 ? gfx_band10.filter.ivf_analog_magnitude(f) :
+    b == 10 ? gfx_band11.filter.ivf_analog_magnitude(f) :
+    b == 11 ? gfx_band12.filter.ivf_analog_magnitude(f) :
+    b == 12 ? gfx_band13.filter.ivf_analog_magnitude(f) :
+    b == 13 ? gfx_band14.filter.ivf_analog_magnitude(f) :
+    b == 14 ? gfx_band15.filter.ivf_analog_magnitude(f) :
+    gfx_band16.filter.ivf_analog_magnitude(f);
+);
+function gc_rows_update() local(b, x, n, row) (
+  n = min(floor(gfx_w), 16384);
+  Gfx_CurveVer != GC_RowVer || n != GC_RowW ? (
+    GC_RowVer = Gfx_CurveVer; GC_RowW = n;
+    b = 0;
+    loop(NUM_BANDS,
+      Band_Enabled[b] == BAND_STATE_ENABLED ? (
+        row = GC_ROWS + b * 16384; x = 0;
+        loop(n, row[x] = 20 * log10(max(band_vis_mag(b, scx_to_freq(x)), 0.000001)); x += 1);
+      );
+      b += 1;
+    );
+  );
+);
+
 function draw_filter_response(group, tc)
   local(xf, step, xo1, yo1, freq, m, scy, midp, tx0, lx0, x0, y0, x1, y1, delta, bottom,
     be0, be1, be2, be3, be4, be5, be6, be7, be8, be9, be10, be11, be12, be13, be14, be15,
@@ -5968,40 +6355,36 @@ function draw_filter_response(group, tc)
   be15 = (Band_Enabled[15] == BAND_STATE_ENABLED) && (Band_Group[15] == group);
 
   bottom = gfx_h - BOTTOM_MARGIN - gfx_texth;
+  gc_rows_update();
 
   xo1 = 0;
   yo1 = (gfx_h - gfx_texth)*0.5;
   xf = 0;
   while (
-    freq = scx_to_freq(xf);
     
-    // Apply the filters
-    m = 1.0;
-
-    be0 ? m *= gfx_band1.filter.ivf_analog_magnitude(freq);
-    be1 ? m *= gfx_band2.filter.ivf_analog_magnitude(freq);
-    be2 ? m *= gfx_band3.filter.ivf_analog_magnitude(freq);
-    be3 ? m *= gfx_band4.filter.ivf_analog_magnitude(freq);
-    be4 ? m *= gfx_band5.filter.ivf_analog_magnitude(freq);
-    be5 ? m *= gfx_band6.filter.ivf_analog_magnitude(freq);
-    be6 ? m *= gfx_band7.filter.ivf_analog_magnitude(freq);
-    be7 ? m *= gfx_band8.filter.ivf_analog_magnitude(freq);
-    be8 ? m *= gfx_band9.filter.ivf_analog_magnitude(freq);
-    be9 ? m *= gfx_band10.filter.ivf_analog_magnitude(freq);
-    be10 ? m *= gfx_band11.filter.ivf_analog_magnitude(freq);
-    be11 ? m *= gfx_band12.filter.ivf_analog_magnitude(freq);
-    be12 ? m *= gfx_band13.filter.ivf_analog_magnitude(freq);
-    be13 ? m *= gfx_band14.filter.ivf_analog_magnitude(freq);
-    be14 ? m *= gfx_band15.filter.ivf_analog_magnitude(freq);
-    be15 ? m *= gfx_band16.filter.ivf_analog_magnitude(freq);
+    // Apply the filters: the cached rows, in dB (ReEQ3 3.9)
+    m = 0;
+    be0 ? m += GC_ROWS[xf];
+    be1 ? m += GC_ROWS[16384 + xf];
+    be2 ? m += GC_ROWS[2 * 16384 + xf];
+    be3 ? m += GC_ROWS[3 * 16384 + xf];
+    be4 ? m += GC_ROWS[4 * 16384 + xf];
+    be5 ? m += GC_ROWS[5 * 16384 + xf];
+    be6 ? m += GC_ROWS[6 * 16384 + xf];
+    be7 ? m += GC_ROWS[7 * 16384 + xf];
+    be8 ? m += GC_ROWS[8 * 16384 + xf];
+    be9 ? m += GC_ROWS[9 * 16384 + xf];
+    be10 ? m += GC_ROWS[10 * 16384 + xf];
+    be11 ? m += GC_ROWS[11 * 16384 + xf];
+    be12 ? m += GC_ROWS[12 * 16384 + xf];
+    be13 ? m += GC_ROWS[13 * 16384 + xf];
+    be14 ? m += GC_ROWS[14 * 16384 + xf];
+    be15 ? m += GC_ROWS[15 * 16384 + xf];
     // ReEQ3: Luftikus mode is in the total
-    group == 0 && Lf_On ? m *= 10 ^ (LF_CURVE[min(xf, 16383)] / 20);
+    group == 0 && Lf_On ? m += LF_CURVE[min(xf, 16383)];
 
-    // Prevent magnitude from blowing up
-    m < 0.001 ? m = 0.001;
-
-    // Convert from scalar to db
-    m = 20 * log10(m);
+    // Prevent magnitude from blowing up (-60 dB)
+    m = max(m, -60);
 
     // Convert db to screen y
     scy = db_to_y(m);
@@ -7620,6 +8003,7 @@ function ui_clip_glow(x, y, w, h, glow) (
  */
 // ReEQ3: the Processing button's text, and the pan field's value
 function ui_proc_label(lab, short) (
+  Proc_Mode == 3 ? strcpy(lab, short ? "Natural" : "Natural Phase") :
   Proc_Mode == 2 ? sprintf(lab, short ? "Mixed %s" : "Mixed · %s", LP_Res == 0 ? "Low" : LP_Res == 1 ? "Med" : LP_Res == 2 ? "High" : "V.High") :
   Proc_Mode ? sprintf(lab, short ? "Linear %s" : "Linear Phase · %s", LP_Res == 0 ? "Low" : LP_Res == 1 ? "Med" : LP_Res == 2 ? "High" : "V.High")
             : strcpy(lab, short ? "Zero Lat." : "Zero Latency");
@@ -9867,7 +10251,7 @@ function lf_round(v) ( v > 0 ? floor(v + 0.5) : v < 0 ? -floor(-v + 0.5) : 0; );
 // The response per column, when anything changed
 function lf_curve_update() local(c) (
   (LF_CurveDirty || LF_CurveW != gfx_w || LF_CurveRate != srate) ? (
-    LF_CurveDirty = 0; LF_CurveW = gfx_w; LF_CurveRate = srate;
+    LF_CurveDirty = 0; LF_CurveW = gfx_w; LF_CurveRate = srate; Gfx_CurveVer += 1;
     c = 0;
     loop(min(gfx_w, 16384), LF_CURVE[c] = lf_response_db(min(scx_to_freq(c), srate * 0.4999), srate); c += 1);
   );
@@ -10688,7 +11072,7 @@ function ui_draw_proc_pop() local(s, pad, pw, ph, px, py, x, y, w, pr, skip, k, 
   ui_pop_head(px, py, pw, "Processing", lat > 0 ? sprintf(#, "Latency %.1f ms", 1000 * lat / srate) : "No latency");
 
   x = px + pad; w = pw - 2 * pad; y = py + 30 * s + 10 * s;
-  k = ui_prow(x, y, w, "MODE", 3, Proc_Mode, pr, "Zero Latency", "Linear", "Mixed", "", "");
+  k = ui_prow(x, y, w, "MODE", 4, Proc_Mode, pr, "Zero Lat.", "Linear", "Mixed", "Natural", "");
   k >= 0 && k != Proc_Mode ? (Proc_Mode = k; slider_automate(Proc_Mode));
   y += 22 * s + 8 * s;
   k = ui_prow(x, y, w, "RESOLUTION", 4, LP_Res, pr, "Low", "Medium", "High", "Very High", "");
@@ -10706,7 +11090,7 @@ function ui_draw_proc_pop() local(s, pad, pw, ph, px, py, x, y, w, pr, skip, k, 
   ui_col(T_BORDER_SUBTLE); gfx_line(x, y, x + w, y, 0);
   y += 1 + 8 * s;
   gfx_setfont(FONT_CAP); ui_col(T_TEXT_DIM);
-  ui_text_l(x, y, 14 * s, Proc_Mode == 2 ? "Mixed: the bands with LIN on are linear phase." : "Linear Phase: no phase shift, at the resolution's latency.");
+  ui_text_l(x, y, 14 * s, Proc_Mode == 3 ? "Natural: the analogue phase too, also near Nyquist (16 ms)." : Proc_Mode == 2 ? "Mixed: the bands with LIN on are linear phase." : "Linear Phase: no phase shift, at the resolution's latency.");
   ui_text_l(x, y + 14 * s, 14 * s, "Spectral bands always run at that resolution.");
   ui_text_l(x, y + 28 * s, 14 * s, "Oversampling: Character and the transformer (31 or 37 samples each).");
   ui_text_l(x, y + 42 * s, 14 * s, "ADAA lowers their aliasing with Oversample Off, at no latency.");
@@ -11060,6 +11444,15 @@ function ui_draw_dyn_block(b, hl, y, xr) local(s, gx, cw, r1, r2, v, nv, a, auto
     gfx_setfont(FONT_CAP); ui_col(Band_SpecMode[b] ? T_ACCENT : nv ? T_TEXT : T_TEXT_DIM);
     ui_text_c(a, lr, 24 * s, 12 * s, "RES");
     ui_clicked(a, lr, 24 * s, 12 * s) ? (Band_SpecMode[b] = !Band_SpecMode[b]; notify_dyn_state(b));
+    // ReEQ3 3.9: frequency-dependent attack and release, "F·T" beside it
+    a += 27 * s;
+    nv = ui_hover(a, lr, 24 * s, 12 * s);
+    ui_help(a, lr, 24 * s, 12 * s, "Frequency-dependent times\nAttack and release grow slower towards\nthe lows and faster towards the highs\n(the set times hold at 1 kHz), so the\nlows are not modulated and the highs\nare caught in time.");
+    Band_SpecSkew[b] ? ui_box(a, lr, 24 * s, 12 * s, 6 * s, T_ACCENT_FILL, 1, T_ACCENT_BORDER)
+                     : ui_box(a, lr, 24 * s, 12 * s, 6 * s, nv ? T_CONTROL_HOVER : T_CONTROL, 1, nv ? T_BORDER_HOVER : T_BORDER);
+    gfx_setfont(FONT_CAP); ui_col(Band_SpecSkew[b] ? T_ACCENT : nv ? T_TEXT : T_TEXT_DIM);
+    ui_text_c(a, lr, 24 * s, 12 * s, "F·T");
+    ui_clicked(a, lr, 24 * s, 12 * s) ? (Band_SpecSkew[b] = !Band_SpecSkew[b]; notify_dyn_state(b));
     a = gx + 3 * cw; v = Band_SpecTilt[b];
     nv = ui_hover(a, r2 - 16 * s, cw, 32 * s);
     v ? ui_box(a + s, r2 - 8 * s, 28 * s, 16 * s, 8 * s, T_ACCENT_FILL, 1, T_ACCENT_BORDER)
@@ -11528,6 +11921,27 @@ function ui_draw_panel()
 // Main execution loop for input and rendering
 ////////////////////////////////////////////////////////////////////////////////////////////
 
+// ReEQ3 3.9: draw only when something can have changed. The frame keeps what was drawn (gfx_clear -1),
+// so a frame with nothing new costs nothing. Full rate while the mouse is over the window or anything is
+// held, open, dragged or fading; with the mouse elsewhere, about 15 frames a second while there is
+// signal (the analyser, meters and dynamics move) or the settings change, and a frame every half second
+// at rest (the watchdog).
+gfx_clear = -1;
+gd_t = time_precise();
+gd_bs = 0; gd_i = 0;
+loop(NUM_BANDS, gd_bs += (Band_Gain[gd_i] * 1.3 + Band_Frequency[gd_i] * 0.0007 + Band_Q[gd_i] * 2.9 + Band_Enabled[gd_i] * 5 +
+                          Band_Type[gd_i] * 7 + Band_Dyn_Gain[gd_i] * 11 + Band_Group[gd_i] * 13) * (gd_i + 1); gd_i += 1);
+(mouse_x != GDL_MX || mouse_y != GDL_MY || mouse_cap != 0) ? (GDL_MX = mouse_x; GDL_MY = mouse_y; GDL_MOVT = gd_t);
+// Over the window: full rate while the mouse moves (and a second after) or signal comes through; a still
+// mouse over a still graph gets 15 frames a second (tooltips still appear)
+gd_now = gfx_w != GD_W || gfx_h != GD_H || mouse_cap != 0 || (mouse_within_window() && (gd_t - GDL_MOVT < 1 || gd_t - Gfx_SigT < 3)) || mouse_wheel != GD_WH ||
+         mouse_hwheel != GD_HW || ui_popup != 0 || button_focus != -1 || node_drag_mode != 0 || (ui_fraw > 0 && ui_fraw < 1) ||
+         ui_sketch || UI_EMBED || TB_FA || !GD_Init;
+gd_soon = mouse_within_window() || Gfx_PV != GD_PV || gd_bs != GDL_BSUM || gd_t - Gfx_SigT < 3 || gd_t - GDL_TIME > 0.5;
+gd_draw = gd_now || (gd_soon && gd_t - GDL_TIME >= 0.045);
+gd_draw ? (
+  GD_W = gfx_w; GD_H = gfx_h; GD_WH = mouse_wheel; GD_HW = mouse_hwheel; GD_PV = Gfx_PV; GDL_BSUM = gd_bs; GDL_TIME = gd_t; GD_Init = 1;
+  Gfx_Frames += 1;
 // Colour changes from the theme editor, while it runs
 theme_live();
 
@@ -11564,11 +11978,47 @@ update_visual_filters();
 
 // Draw everything
 
-// Background: a faint vertical gradient over the graph
-ui_bg_h = max(gfx_h - BOTTOM_MARGIN, 1);
-ui_bgi = T_GRAPH_BG * 4; ui_bgj = T_GRAPH_BG_LOW * 4;
-gfx_gradrect(0, 0, gfx_w, ui_bg_h, Pal[ui_bgi] / 255, Pal[ui_bgi + 1] / 255, Pal[ui_bgi + 2] / 255, Pal[ui_bgi + 3], 0, 0, 0, 0,
-  (Pal[ui_bgj] - Pal[ui_bgi]) / 255 / ui_bg_h, (Pal[ui_bgj + 1] - Pal[ui_bgi + 1]) / 255 / ui_bg_h, (Pal[ui_bgj + 2] - Pal[ui_bgi + 2]) / 255 / ui_bg_h, 0);
+// ReEQ3 3.9: what changes rarely is drawn into images when it changes and copied each frame. The
+// palette's checksum (the theme), and the layout, say when.
+gc_i = 0; gc_pal = 0;
+loop(PAL_N * 4, gc_pal = gc_pal * 1.000003 + Pal[gc_i] * (gc_i % 7 + 1); gc_i += 1);
+gc_lay = gfx_w + gfx_h * 10007 + BOTTOM_MARGIN * 31.7 + HEADER_H * 3.1 + gfx_texth * 0.13 + ui_pt(100) * 0.37 +
+         compact_width * 3 + compact_height * 5 + very_compact_width * 7 + very_compact_height * 11 + HIDPI * 13 + gc_pal;
+
+// Background: a faint vertical gradient over the graph (black below it, as the cleared frame was)
+gc_lay != GC_BG ? (
+  GC_BG = gc_lay;
+  gfx_setimgdim(101, 0, 0); gfx_setimgdim(101, gfx_w, gfx_h); gfx_dest = 101;
+  gfx_set(0, 0, 0, 1); gfx_rect(0, 0, gfx_w, gfx_h);
+  ui_bg_h = max(gfx_h - BOTTOM_MARGIN, 1);
+  ui_bgi = T_GRAPH_BG * 4; ui_bgj = T_GRAPH_BG_LOW * 4;
+  gfx_gradrect(0, 0, gfx_w, ui_bg_h, Pal[ui_bgi] / 255, Pal[ui_bgi + 1] / 255, Pal[ui_bgi + 2] / 255, Pal[ui_bgi + 3], 0, 0, 0, 0,
+    (Pal[ui_bgj] - Pal[ui_bgi]) / 255 / ui_bg_h, (Pal[ui_bgj + 1] - Pal[ui_bgi + 1]) / 255 / ui_bg_h, (Pal[ui_bgj + 2] - Pal[ui_bgi + 2]) / 255 / ui_bg_h, 0);
+  gfx_dest = -1;
+);
+// The base the analyser draws over: the background, the shade over the lower half, the grid and the
+// bands' fills and lines (image 102), drawn again when the layout, the dB range or a band's drawn shape
+// changes, else copied
+band = 0;
+loop(NUM_BANDS, ui_band_col(band); Band_Red[band] = gfx_r; Band_Green[band] = gfx_g; Band_Blue[band] = gfx_b; band += 1);
+gc_sig = gc_lay + DB_EQ_RANGE * 977.3 + DB_EQ_RANGE_STEPS * 131.1 + Gfx_CurveVer * 1.7 + tb_rm_on * 19;
+gc_i = 0; loop(NUM_BANDS, gc_sig += (Band_Enabled[gc_i] + 3 * Band_Group[gc_i]) * (gc_i + 1) * 41; gc_i += 1);
+gc_sig != GC_BASE ? (
+  GC_BASE = gc_sig; GC_NBASE += 1;
+  gfx_setimgdim(102, 0, 0); gfx_setimgdim(102, gfx_w, gfx_h); gfx_dest = 102;
+  gfx_x = gfx_y = 0; gfx_a = 1; gfx_mode = 2; gfx_blit(101, 1, 0); gfx_mode = 0;
+  ht = (gfx_h - BOTTOM_MARGIN - gfx_texth) + 2;
+  ui_bgi = T_GRAPH_SHADE * 4;
+  dst_a = Pal[ui_bgi + 3] / ht;
+  // The shade, a row at a time (a gradient from nothing to its full alpha; rows are much quicker)
+  gfx_r = Pal[ui_bgi] / 255; gfx_g = Pal[ui_bgi + 1] / 255; gfx_b = Pal[ui_bgi + 2] / 255;
+  gc_i = 0;
+  loop(floor(ht / 2), gfx_a = dst_a * 2 * (gc_i + 0.5); gfx_rect(0, floor(ht / 2) + gc_i, gfx_w, 1); gc_i += 1);
+  !very_compact_height && !very_compact_width ? draw_grid();
+  !tb_rm_on ? draw_filter_bands();
+  gfx_dest = -1;
+);
+gfx_x = gfx_y = 0; gfx_a = 1; gfx_mode = 2; gfx_blit(102, 1, 0); gfx_mode = 0;
 
 Display_Mode != 2 ? (
   spectrum.bars = An_Bars;
@@ -11633,16 +12083,7 @@ Ghost_Band >= 0 ? (
 );
 
 
-ht = (gfx_h - BOTTOM_MARGIN - gfx_texth) + 2;
-
-ui_bgi = T_GRAPH_SHADE * 4;
-dst_a = Pal[ui_bgi + 3] / ht;
-gfx_gradrect(0, ht/2, gfx_w, ht/2, Pal[ui_bgi] / 255, Pal[ui_bgi + 1] / 255, Pal[ui_bgi + 2] / 255, 0,    0, 0, 0, 0, 0, 0, 0, dst_a*2); 
-
-// Draw the lined grid
-!very_compact_height && !very_compact_width ? (
-  draw_grid();
-);
+// (The shade and the grid are in the base image, under the analyser.)
 // ReEQ3: the piano
 Show_Piano && !UI_EMBED && !compact_height ? draw_piano_strip();
 
@@ -11656,7 +12097,7 @@ loop(NUM_BANDS, (
   );
 );
 
-!tb_rm_on ? draw_filter_bands();
+// (The bands' fills and lines are in the base image.)
 
 // Determine which filter response curves to draw
 drawMid = 0;
@@ -12413,3 +12854,4 @@ UI_EMBED ? (
 
 // Remember the mouse buttons for the next frame's fresh-press test
 ui_prev_cap = mouse_cap;
+);

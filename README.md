@@ -4,7 +4,7 @@
 
 ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0** de Justin Johnson ([ReJJ](https://github.com/Justin-Johnson/ReJJ), MIT) y le añade las funciones de FabFilter Pro‑Q 4 que se pueden hacer en JSFX. Conserva todo lo de ReEQ²: 16 bandas, filtros ajustados a la curva analógica hasta Nyquist, dinámica por banda con tres sidechains, lookahead, analizador y temas.
 
-**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.8.0**.
+**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.9.0**.
 
 ## Instalación
 
@@ -16,6 +16,15 @@ ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0*
 3. Requisitos: REAPER 7.45 o posterior (lo mismo que ReEQ² 2.2). La lista de instancias usa `get_host_placement`, disponible desde REAPER 6.74.
 
 > Para escribir valores en la ventana del plugin, activa *Send all keyboard input to plug-in* en el menú de la ventana de FX. Si no, REAPER intercepta las teclas.
+
+## Novedades de la 3.9
+
+- **Dinámica en paralelo**: las campanas y shelves dinámicos ya no mueven coeficientes. La banda queda en su ganancia estática y una copia con todo el rango se mezcla detrás con un multiplicador suavizado muestra a muestra (idea de ZL Equalizer). Con la acción completa es exactamente la banda estática más la del rango; el residuo de modulación baja unos 3 dB.
+- **Natural Phase**: cuarto modo de procesado. Las bandas suenan como en Zero Latency y una corrección FFT corta les devuelve la fase analógica también cerca de Nyquist (idea del Matched Phase de ZL Equalizer). 768 muestras de latencia a 48 kHz; una campana de 10 kHz coincide con su prototipo analógico con un error de 0,002 dB y 0,2°.
+- **Tiempos según la frecuencia** en las bandas espectrales (`F·T`): ataque y release más lentos en graves y más rápidos en agudos, con los ajustados en 1 kHz (idea del skew de ZL Spectrum Equalizer).
+- **Interfaz mucho más ligera**: fondo, rejilla y rellenos de las bandas se dibujan solo cuando cambian, las curvas suman respuestas guardadas por columna, y la ventana deja de redibujarse cuando no hay nada nuevo (completa con el ratón encima, unas 15 imágenes/s fuera con señal, 2/s en reposo). Con 8 bandas, del 26 % al 7 % de un núcleo.
+- **Transformadores casi el doble de rápidos** (solver de Newton con parada temprana y sin potencias; etapa BA283 en tabla), con la misma salida.
+- Ideas de ZL Equalizer y ZL Spectrum Equalizer (ZL Audio, AGPL-3.0); el código de ReEQ³ es propio.
 
 ## Novedades de la 3.8
 
@@ -172,8 +181,8 @@ Una instancia nueva arranca con el espectro del analizador en **Full**, los ajus
 - ReEQ³ es un archivo distinto: los proyectos con ReEQ² no cambian hasta que ejecutes el script de migración.
 - Desde la 3.7, los sliders 9 y 10 son **Mix** y **Bypass**. El techo y el suelo del analizador, que estaban ahí, pasan al estado guardado, y los proyectos anteriores se convierten al cargar.
 - Los sliders 1‑233 son los de ReEQ². ReEQ³ añade los sliders 234‑238 (Output Pan, Pan Mode, Character, Processing Mode y Linear Phase Resolution), 239‑250 (modo Luftikus) 251‑253 (transformador de salida: encendido, drive y modelo) y 254‑256 (Clarity: encendido, Recover y Tame).
-- La 3.8 añade el valor *Mixed* al slider 237 (Processing Mode).
-- El estado guardado es la versión 124. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
+- La 3.8 añade el valor *Mixed* al slider 237 (Processing Mode) y la 3.9 el valor *Natural Phase*.
+- El estado guardado es la versión 125. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
 
 ## Limitaciones conocidas
 
@@ -193,5 +202,5 @@ MIT.
 - © 2021–2026 Justin Johnson, por ReEQ².
 - El núcleo de los filtros deriva de ivantsov-filters de Yuriy Ivantsov (MIT).
 - El modo Luftikus es un port de Luftikus, © 2019 lkjb (MIT).
-- Ideas de la 3.8 a partir de OpenFilter (AGPL-3.0), sin código suyo.
+- Ideas de la 3.8 a partir de OpenFilter y de la 3.9 a partir de ZL Equalizer / ZL Spectrum Equalizer (AGPL-3.0), sin código suyo.
 - Las licencias están en el código.

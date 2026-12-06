@@ -93,21 +93,40 @@ function tx_di(l) local(a, s, ap) (
            : (1 + (1 + TX_P) * ap) / (TX_L0 * 0.02);
 );
 
+// ReEQ3 3.9: the current and its slope together (they share the powers), a^3.5 as a^3 sqrt(a) rather
+// than a pow, for the solver below
+function tx_idi(l) local(a, s, ap, q) (
+  a = abs(l) / TX_LK; ap = a * a * a * sqrt(a); q = l / TX_LS; s = 1 - q * q;
+  s > 0.02 ? (
+    TXI = l / TX_L0 * (1 + ap) / s;
+    TXD = (1 + (1 + TX_P) * ap) / (TX_L0 * s) + l * (1 + ap) / TX_L0 * (2 * l / (TX_LS * TX_LS)) / (s * s);
+  ) : (
+    TXI = l / TX_L0 * (1 + ap) / 0.02;
+    TXD = (1 + (1 + TX_P) * ap) / (TX_L0 * 0.02);
+  );
+);
+
 /*
  * One sample of one channel (its state in the instance): x in, the transformed sample out, at the same
- * level. g is the drive as a gain.
+ * level. g is the drive as a gain. ReEQ3 3.9: Newton stops as soon as its step is below 1e-12 of the knee
+ * flux (one or two steps for most samples; at most three, as before).
  */
-function tx_tick(x, g) instance(lam, vp, x1, x2, y1, y2) local(vs, base, l, f, fp, va, y) (
+function tx_tick(x, g) instance(lam, vp, x1, x2, y1, y2) local(vs, base, l, f, fp, va, y, n, dl, ht) (
   vs = x * TX_VFS * g;
+  ht = TX_T * 0.5 / TX_G;
   base = lam + TX_T * 0.5 * vp;
   l = lam + TX_T * vp;
-  loop(3,
-    f = l - base - TX_T * 0.5 * (vs / TX_R1 - tx_i(l)) / TX_G;
-    fp = 1 + TX_T * 0.5 * tx_di(l) / TX_G;
-    l -= f / fp;
+  n = 0;
+  while (
+    tx_idi(l);
+    f = l - base - ht * (vs / TX_R1 - TXI);
+    fp = 1 + ht * TXD;
+    dl = f / fp; l -= dl; n += 1;
+    n < 3 && abs(dl) > TX_LK * 0.000000000001;
   );
   lam = l;
-  va = (vs / TX_R1 - tx_i(l)) / TX_G;
+  tx_idi(l);
+  va = (vs / TX_R1 - TXI) / TX_G;
   vp = va;
   va *= TX_NORM / (TX_VFS * g);
   // Leakage and capacitance
@@ -171,6 +190,13 @@ function ne_amp(v) local(c, k) (
   v / (1 + abs(v / c) ^ k) ^ (1 / k);
 );
 
+// ReEQ3 3.9: the BA283 stage as a table (32768 points over +-NE_AAV volts, linear between them; the
+// error is below -110 dB of the signal), instead of two pows a sample
+function ne_amp_t(v) local(u, i) (
+  u = (v + NE_AAV) * NE_ATI;
+  u <= 0 ? ne_amp(v) : u >= NE_ATN - 1 ? ne_amp(v) : (i = floor(u); NE_AT[i] + (u - i) * (NE_AT[i + 1] - NE_AT[i]));
+);
+
 /*
  * ReEQ3 3.8 antiderivative anti-aliasing (ADAA) of the BA283 stage, after Parker, Zavalishin and Le
  * Bivic (DAFx 2016) and Bilbao et al. (IEEE SPL 2017), as Jatin Chowdhury's notes present it: the
@@ -212,27 +238,43 @@ function ne_G(v) local(u, i, t, t2, t3, f0, f1, g0, g1, va, vb, aa, ab) (
 );
 function ne_amp_aa(v) instance(v1, ax1, ay1) local(d, r, lin) (
   d = v - v1;
-  r = abs(d) > 0.0001 ? (ne_G(v) - ne_G(v1)) / d : ne_amp(0.5 * (v + v1)) - NE_AAK * 0.5 * (v + v1);
+  r = abs(d) > 0.0001 ? (ne_G(v) - ne_G(v1)) / d : ne_amp_t(0.5 * (v + v1)) - NE_AAK * 0.5 * (v + v1);
   lin = 0.3333333333333333 * v + ax1 - 0.3333333333333333 * ay1;
   ax1 = v; ay1 = lin; v1 = v;
   NE_AAK * lin + r;
 );
 
-function ne_tick(x, g) instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) local(vs, base, l, f, fp, va, y) (
+// ReEQ3 3.9: the same for the LO1166's core (power 6: multiplications)
+function ne_idi(l) local(a, s, a2, ap, q) (
+  a = abs(l) / NE_LK; a2 = a * a; ap = a2 * a2 * a2; q = l / NE_LS; s = 1 - q * q;
+  s > 0.02 ? (
+    NEI = l / NE_L0 * (1 + ap) / s;
+    NED = (1 + (1 + NE_P) * ap) / (NE_L0 * s) + l * (1 + ap) / NE_L0 * (2 * l / (NE_LS * NE_LS)) / (s * s);
+  ) : (
+    NEI = l / NE_L0 * (1 + ap) / 0.02;
+    NED = (1 + (1 + NE_P) * ap) / (NE_L0 * 0.02);
+  );
+);
+function ne_tick(x, g) instance(lam, vp, x1, x2, y1, y2, hx, hy, pu, pc) local(vs, base, l, f, fp, va, y, n, dl, ht) (
   vs = x * TX_VFS * g / NE_N;
   pu = vs * vs;
-  vs = ADAA_On && OS_Q == 0 ? this.aa.ne_amp_aa(vs) : ne_amp(vs);
+  vs = ADAA_On && OS_Q == 0 ? this.aa.ne_amp_aa(vs) : ne_amp_t(vs);
   pc = vs * vs;
   hy = NE_HP * (hy + vs - hx); hx = vs; vs = hy;
+  ht = NE_T * 0.5 / NE_G;
   base = lam + NE_T * 0.5 * vp;
   l = lam + NE_T * vp;
-  loop(3,
-    f = l - base - NE_T * 0.5 * (vs / NE_R1 - (ne_i0(l + NE_L0B) - NE_IDC)) / NE_G;
-    fp = 1 + NE_T * 0.5 * ne_di0(l + NE_L0B) / NE_G;
-    l -= f / fp;
+  n = 0;
+  while (
+    ne_idi(l + NE_L0B);
+    f = l - base - ht * (vs / NE_R1 - (NEI - NE_IDC));
+    fp = 1 + ht * NED;
+    dl = f / fp; l -= dl; n += 1;
+    n < 3 && abs(dl) > NE_LK * 0.000000000001;
   );
   lam = l;
-  va = (vs / NE_R1 - (ne_i0(l + NE_L0B) - NE_IDC)) / NE_G;
+  ne_idi(l + NE_L0B);
+  va = (vs / NE_R1 - (NEI - NE_IDC)) / NE_G;
   vp = va;
   va *= NE_NORM * NE_N / (TX_VFS * g);
   y = NE_B0 * va + NE_B1 * x1 + NE_B2 * x2 - NE_A1 * y1 - NE_A2 * y2;

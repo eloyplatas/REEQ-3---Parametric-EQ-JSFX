@@ -38,6 +38,11 @@ function lp_alloc(base, lmax) local(p, nmax) (
   LP_M12 = p; p += lmax + 1;
   LP_M21 = p; p += lmax + 1;
   LP_M22 = p; p += lmax + 1;
+  // ReEQ3 3.9: their imaginary parts, used when LP_CPLX (Natural Phase's correction is complex)
+  LP_M11I = p; p += lmax + 1;
+  LP_M12I = p; p += lmax + 1;
+  LP_M21I = p; p += lmax + 1;
+  LP_M22I = p; p += lmax + 1;
   // Input rings (main pair and one sidechain pair), output accumulators, windows
   LP_INL = p; p += lmax;
   LP_INR = p; p += lmax;
@@ -64,21 +69,33 @@ function lp_alloc(base, lmax) local(p, nmax) (
 function lp_identity() (
   memset(LP_M11, 1, LP_NB); memset(LP_M22, 1, LP_NB);
   memset(LP_M12, 0, LP_NB); memset(LP_M21, 0, LP_NB);
-  LP_CROSS = 0;
+  LP_CROSS = 0; LP_CPLX = 0;
 );
 
 /*
  * Design two real zero-phase responses ga, gb (per bin 0..LP_N/2) into the linear-phase filters ha, hb
  * (complex, per bin 0..LP_N/2, with the 1/LP_N of the engine's inverse transform folded in)
  */
-function lp_design_pair(ga, gb, ha, hb) local(k, j, b, kk, n, zr, zi, wr, wi, sc, w) (
+function lp_design_pair(ga, gb, ha, hb, gai, gbi) local(k, j, b, kk, n, zr, zi, wr, wi, sc, w, ar, ai, br, bi) (
   b = LP_DBUF;
-  // Zero-phase spectra, mirrored: C[k] = ga[k] + i gb[k]
+  // Zero-phase spectra, mirrored: C[k] = ga[k] + i gb[k]. ReEQ3 3.9: with imaginary parts (gai, gbi >= 0)
+  // the responses are any real filters': C[k] = Ga + i Gb, C[N-k] = conj(Ga) + i conj(Gb).
+  gai >= 0 ? (
+    k = 0;
+    loop(LP_NB,
+      ar = ga[k]; ai = gai[k]; br = gb[k]; bi = gbi[k];
+      (k == 0 || k == LP_L) ? (ai = bi = 0);
+      b[2 * k] = ar - bi; b[2 * k + 1] = ai + br;
+      k > 0 && k < LP_L ? (j = LP_N - k; b[2 * j] = ar + bi; b[2 * j + 1] = br - ai);
+      k += 1;
+    );
+  ) : (
   k = 0;
   loop(LP_NB,
     b[2 * k] = ga[k]; b[2 * k + 1] = gb[k];
     k > 0 && k < LP_L ? (j = LP_N - k; b[2 * j] = ga[k]; b[2 * j + 1] = gb[k]);
     k += 1;
+  );
   );
   fft_ipermute(b, LP_N);
   ifft(b, LP_N);
@@ -113,8 +130,8 @@ function lp_design_pair(ga, gb, ha, hb) local(k, j, b, kk, n, zr, zi, wr, wi, sc
  * channels)
  */
 function lp_design_full() (
-  lp_design_pair(LP_M11, LP_M22, LP_H11, LP_H22);
-  LP_CROSS ? lp_design_pair(LP_M12, LP_M21, LP_H12, LP_H21) : (
+  lp_design_pair(LP_M11, LP_M22, LP_H11, LP_H22, LP_CPLX ? LP_M11I : -1, LP_CPLX ? LP_M22I : -1);
+  LP_CROSS ? lp_design_pair(LP_M12, LP_M21, LP_H12, LP_H21, LP_CPLX ? LP_M12I : -1, LP_CPLX ? LP_M21I : -1) : (
     memset(LP_H12, 0, 2 * LP_NB); memset(LP_H21, 0, 2 * LP_NB);
   );
   LP_HCROSS = LP_CROSS;
