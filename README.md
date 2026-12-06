@@ -4,7 +4,7 @@
 
 ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0** de Justin Johnson ([ReJJ](https://github.com/Justin-Johnson/ReJJ), MIT) y le añade las funciones de FabFilter Pro‑Q 4 que se pueden hacer en JSFX. Conserva todo lo de ReEQ²: 16 bandas, filtros ajustados a la curva analógica hasta Nyquist, dinámica por banda con tres sidechains, lookahead, analizador y temas.
 
-**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.9.0**.
+**Manual** (inglés y castellano): [ReEQ3-Manual-EN-ES.pdf](ReEQ3-Manual-EN-ES.pdf). Versión actual: **3.10.0**.
 
 ## Instalación
 
@@ -16,6 +16,11 @@ ReEQ³ es un ecualizador paramétrico JSFX para REAPER. Parte de **ReEQ² 2.2.0*
 3. Requisitos: REAPER 7.45 o posterior (lo mismo que ReEQ² 2.2). La lista de instancias usa `get_host_placement`, disponible desde REAPER 6.74.
 
 > Para escribir valores en la ventana del plugin, activa *Send all keyboard input to plug-in* en el menú de la ventana de FX. Si no, REAPER intercepta las teclas.
+
+## Novedades de la 3.10
+
+- **Offset M/S**: retrasa la Side o la Mid de toda la salida hasta 20 ms (Processing › M/S Offset; deslizador cúbico, fraccional, sin latencia). Se guarda con el proyecto; no es automatizable porque no quedan sliders libres.
+- **FX por banda** (botón `FX` en la cabecera del panel de banda): un **Character** propio (Clean, Subtle o Warm) y el mismo **offset M/S**, solo sobre la zona de frecuencias de la banda (alrededor de una campana, por debajo de un shelf de graves o un corte de agudos, por encima de un shelf de agudos o un corte de graves). Con FX apagado la banda no se toca.
 
 ## Novedades de la 3.9
 
@@ -182,7 +187,7 @@ Una instancia nueva arranca con el espectro del analizador en **Full**, los ajus
 - Desde la 3.7, los sliders 9 y 10 son **Mix** y **Bypass**. El techo y el suelo del analizador, que estaban ahí, pasan al estado guardado, y los proyectos anteriores se convierten al cargar.
 - Los sliders 1‑233 son los de ReEQ². ReEQ³ añade los sliders 234‑238 (Output Pan, Pan Mode, Character, Processing Mode y Linear Phase Resolution), 239‑250 (modo Luftikus) 251‑253 (transformador de salida: encendido, drive y modelo) y 254‑256 (Clarity: encendido, Recover y Tame).
 - La 3.8 añade el valor *Mixed* al slider 237 (Processing Mode) y la 3.9 el valor *Natural Phase*.
-- El estado guardado es la versión 125. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
+- El estado guardado es la versión 126. Carga los estados de todas las versiones anteriores, incluidos los de la edición con A/B, fase y goniómetro.
 
 ## Limitaciones conocidas
 

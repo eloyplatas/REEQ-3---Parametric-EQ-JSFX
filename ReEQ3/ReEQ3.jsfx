@@ -1,6 +1,6 @@
 desc: ReEQ3 - Parametric Graphic Equalizer
 tags filters
-version: 3.9.0  //<--- Make sure you change VERSION below if this changes!!
+version: 3.10.0  //<--- Make sure you change VERSION below if this changes!!
 author: Eloy Platas, after ReEQ2 by Justin Johnson
 license: MIT
 
@@ -317,7 +317,7 @@ options:no_meter gmem=ReEQ3 maxmem=16777216
 @init
 
 // This should be the same as in the comment header
-#VERSION = "3.9.0";
+#VERSION = "3.10.0";
 
 gfx_ext_retina  = 1;
 
@@ -1300,6 +1300,101 @@ function band_par(grp) instance (pfilt, pk, pkstep, pcnt) local (m, sd) (
 );
 
 /*
+ * ===================================================================================================
+ * ReEQ3 3.10: per band Character and M/S offset
+ * ===================================================================================================
+ *
+ * Both act on the band's region of the signal, after the band's filter: a bell's, notch's, band-pass's
+ * or all-pass's frequency and Q (a band-pass of unity peak), below a low shelf or high cut (low pass), above
+ * a high shelf or low cut (high pass), everything for the tilts. The region comes from a state-variable
+ * filter (Simper's trapezoidal SVF) and is only ever replaced by itself changed, so with nothing to do
+ * the signal is untouched: out = x + (f(r) - r).
+ *   Character: the region goes through the Subtle or Warm curve (Character's, with its bias taken out),
+ *   in the band's placement; only what the curve adds is added back (with ADAA when it is on, so it is
+ *   smooth at 1x), its DC taken out at 5 Hz.
+ *   M/S offset: the region's Side (positive) or Mid (negative) is delayed by up to 20 ms (fractional, 4-point
+ *   Hermite; the delay glides over 30 ms), whatever the band's placement.
+ * The global M/S offset (in the Processing popover; saved with the state, there is no slider left for it)
+ * does the same to the whole signal, after Character.
+ */
+function chr2_tanh(x) local(e) ( x = min(max(x, -20), 20); e = exp(2 * x); (e - 1) / (e + 1); );
+function chr2_set() local(m) (
+  m = 1;
+  loop(2,
+    CH2_D[m] = m == 1 ? 0.55 : 1.25; CH2_B[m] = m == 1 ? 0.12 : 0.32;
+    CH2_T[m] = chr2_tanh(CH2_D[m] * CH2_B[m]); CH2_K[m] = 1 / (CH2_D[m] * (1 - CH2_T[m] * CH2_T[m]));
+    m += 1;
+  );
+);
+function chr2_res(x, m) ( (chr2_tanh(CH2_D[m] * (x + CH2_B[m])) - CH2_T[m]) * CH2_K[m] - x; );
+function chr2_G(x, m) local(y, ay) (
+  y = CH2_D[m] * (x + CH2_B[m]); ay = abs(y);
+  CH2_K[m] * ((ay + log(1 + exp(-2 * ay)) - 0.6931471805599453) / CH2_D[m] - CH2_T[m] * x) - 0.5 * x * x;
+);
+// What the curve adds to x, ADAA'd (one instance per channel)
+function chr2_add(x, m) instance(x1) local(d, r) (
+  ADAA_On ? (
+    d = x - x1;
+    r = abs(d) > 0.00001 ? (chr2_G(x, m) - chr2_G(x1, m)) / d : chr2_res(0.5 * (x + x1), m);
+    x1 = x; r;
+  ) : chr2_res(x, m);
+);
+// Simper's SVF: the region of v0 (mode 0 all, 1 band-pass of unity peak, 2 low, 3 high)
+function svf_reg(v0) instance(ic1, ic2) local(v1, v2, v3) (
+  v3 = v0 - ic2; v1 = SV_A1 * ic1 + SV_A2 * v3; v2 = ic2 + SV_A2 * ic1 + SV_A3 * v3;
+  ic1 = 2 * v1 - ic1; ic2 = 2 * v2 - ic2;
+  SV_M == 0 ? v0 : SV_M == 1 ? SV_K * v1 : SV_M == 2 ? v2 : v0 - SV_K * v1 - v2;
+);
+function svf_load() instance(a1, a2, a3, k, m) ( SV_A1 = a1; SV_A2 = a2; SV_A3 = a3; SV_K = k; SV_M = m; );
+// The band's region filter's coefficients (per block)
+function band_post_set(b) instance(a1, a2, a3, k, m) local(t, f, q, g) (
+  t = Band_Type[b]; f = min(max(Band_Frequency[b], 10), srate * 0.45);
+  m = t == FILTER_PEAK || t == FILTER_NOTCH || t == FILTER_BAND_PASS || t == FILTER_ALL_PASS ? 1 :
+      t == FILTER_LOW_SHELF || t == FILTER_PULTEC_LOW_SHELF || t == FILTER_HIGH_CUT || t == FILTER_HIGH_CUT_BUTTERWORTH || t == FILTER_HIGH_CUT_ANALOG ? 2 :
+      t == FILTER_HIGH_SHELF || t == FILTER_LOW_CUT || t == FILTER_LOW_CUT_BUTTERWORTH || t == FILTER_LOW_CUT_ANALOG ? 3 : 0;
+  q = m == 1 ? min(max(Band_Q[b], 0.1), 40) : 0.7071;
+  g = tan($pi * f / srate); k = 1 / q;
+  a1 = 1 / (1 + g * (g + k)); a2 = g * a1; a3 = g * a2;
+);
+// A fractional read d samples back from the write position (4-point Hermite)
+function ofs_read(buf, d) local(p, i, fr, ym1, y0, y1, y2, c1, c2, c3) (
+  p = OFS_W - d; i = floor(p); fr = p - i;
+  ym1 = buf[(i - 1) & (OFS_N - 1)]; y0 = buf[i & (OFS_N - 1)]; y1 = buf[(i + 1) & (OFS_N - 1)]; y2 = buf[(i + 2) & (OFS_N - 1)];
+  c1 = 0.5 * (y1 - ym1); c2 = ym1 - 2.5 * y0 + 2 * y1 - 0.5 * y2; c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+  ((c3 * fr + c2) * fr + c1) * fr + y0;
+);
+// One sample of a band's Character and offset, after its filter, in its placement
+function band_post(b, grp) instance(rA, rB, oL, oR, chA, chB, dca, dcb, ofd, a1, a2, a3, k, m)
+  local(cm, x0, x1, ra, rb, ad, mm, sd, sel, buf, tg) (
+  this.svf_load();
+  cm = Band_Char[b];
+  cm > 0 ? (
+    grp === 1 || grp === 2 ? (
+      mm = (spl0 + spl1) * 0.5; sd = (spl0 - spl1) * 0.5;
+      x0 = grp === 1 ? mm : sd;
+      ra = rA.svf_reg(x0);
+      ad = chA.chr2_add(ra, cm); dca += CH2_HP * (ad - dca); ad -= dca;
+      grp === 1 ? mm += ad : sd += ad;
+      spl0 = mm + sd; spl1 = mm - sd;
+    ) : (
+      grp !== 4 ? (ra = rA.svf_reg(spl0); ad = chA.chr2_add(ra, cm); dca += CH2_HP * (ad - dca); spl0 += ad - dca);
+      grp !== 3 ? (rb = rB.svf_reg(spl1); ad = chB.chr2_add(rb, cm); dcb += CH2_HP * (ad - dcb); spl1 += ad - dcb);
+    );
+  );
+  tg = Band_Ofs[b] * 0.001 * srate;
+  ofd += OFS_K * (tg - ofd);
+  abs(ofd) > 0.0001 || abs(tg) > 0 ? (
+    ra = oL.svf_reg(spl0); rb = oR.svf_reg(spl1);
+    sel = ofd > 0;
+    x1 = sel ? (ra - rb) * 0.5 : (ra + rb) * 0.5;
+    buf = Band_OfsBuf + b * OFS_N;
+    buf[OFS_W] = x1;
+    ad = ofs_read(buf, min(abs(ofd), OFS_N - 4)) - x1;
+    sel ? (spl0 += ad; spl1 -= ad) : (spl0 += ad; spl1 += ad);
+  );
+);
+
+/*
  * Convert slider % to frequency
  */
 function per_to_freq(x, range) (
@@ -1368,6 +1463,7 @@ function band_dyn_defaults(b) (
   Band_SpecDensity[b] = 50;
   Band_SpecTilt[b] = 1;
   Band_SpecSkew[b] = 1;
+  Band_Char[b] = 0; Band_Ofs[b] = 0;
   Band_SpecMode[b] = 0;
   Band_Lin[b] = Band_Brick[b] = 0;
   Band_Dyn_AutoLvl[b] = -60;
@@ -1394,6 +1490,7 @@ function band_dyn_copy(b, other) (
   Band_SpecDensity[b] = Band_SpecDensity[other];
   Band_SpecTilt[b] = Band_SpecTilt[other];
   Band_SpecSkew[b] = Band_SpecSkew[other];
+  Band_Char[b] = Band_Char[other]; Band_Ofs[b] = Band_Ofs[other];
   Band_SpecMode[b] = Band_SpecMode[other];
   Band_Lin[b] = Band_Lin[other]; Band_Brick[b] = Band_Brick[other];
 );
@@ -3132,6 +3229,11 @@ init_rate != srate ? (
   // ReEQ3 3.8: spectral Resonance mode, linear phase per band (Mixed), brickwall cuts
   Band_SpecMode = MEMORY.alloc_memory(NUM_BANDS);
   Band_SpecSkew = MEMORY.alloc_memory(NUM_BANDS);
+  // ReEQ3 3.10: per band Character (0 Clean, 1 Subtle, 2 Warm) and M/S offset (ms: + delays the band's Side,
+  // - its Mid), with their delay lines (8192 samples each: 20 ms at 192 kHz with room) and the global one
+  Band_Char = MEMORY.alloc_memory(NUM_BANDS); Band_Ofs = MEMORY.alloc_memory(NUM_BANDS);
+  OFS_N = 8192; Band_OfsBuf = MEMORY.alloc_memory(NUM_BANDS * OFS_N); MSO_Buf = MEMORY.alloc_memory(OFS_N); OFS_W = 0;
+  Band_Post = MEMORY.alloc_memory(NUM_BANDS);
   Band_Lin = MEMORY.alloc_memory(NUM_BANDS);
   Band_Brick = MEMORY.alloc_memory(NUM_BANDS);
   // Auto threshold: the long-term level each band's detector follows (not saved)
@@ -3613,6 +3715,11 @@ compact_width = 0;
   NE_AAG = MEMORY.alloc_memory(16384); NE_AAF = MEMORY.alloc_memory(16384); ne_aa_setup();
   NE_ATN = 32768; NE_AT = MEMORY.alloc_memory(NE_ATN); NE_ATI = (NE_ATN - 1) / (2 * NE_AAV);
   ne_at_i = 0; loop(NE_ATN, NE_AT[ne_at_i] = ne_amp(ne_at_i / NE_ATI - NE_AAV); ne_at_i += 1);
+  // ReEQ3 3.10: per band Character's curves, its DC filter, and the offsets' glide
+  CH2_D = MEMORY.alloc_memory(3); CH2_B = MEMORY.alloc_memory(3); CH2_T = MEMORY.alloc_memory(3); CH2_K = MEMORY.alloc_memory(3);
+  chr2_set();
+  CH2_HP = 1 - exp(-2 * $pi * 5 / srate);
+  OFS_K = 1 - exp(-1 / (0.03 * srate));
   ADAA_On = 1;
   Dyn_Par = 1; // ReEQ3 3.9: dynamic bells and shelves in parallel form (0: the old gliding sections, for comparison)
   tx_setup(srate); ne_setup(srate); tx0.tx_reset(); tx1.tx_reset(); ne0.ne_reset(); ne1.ne_reset(); nemk.eu = nemk.ec = 0; nemk.gm = 1;
@@ -3839,6 +3946,8 @@ file_avail(handle) >= 0 ? (
       ) : (memset(Band_SpecMode, 0, NUM_BANDS); memset(Band_Lin, 0, NUM_BANDS); memset(Band_Brick, 0, NUM_BANDS); AG_Mode = 0; ADAA_On = 0);
       // Frequency-dependent spectral times, from 125 (off in older projects, so they sound as they did)
       version >= 125 ? file_mem(0, Band_SpecSkew, NUM_BANDS) : memset(Band_SpecSkew, 0, NUM_BANDS);
+      // Per band Character and M/S offset, from 126
+      version >= 126 ? (file_mem(0, Band_Char, NUM_BANDS); file_mem(0, Band_Ofs, NUM_BANDS); file_var(0, MS_Offset)) : (memset(Band_Char, 0, NUM_BANDS); memset(Band_Ofs, 0, NUM_BANDS); MS_Offset = 0);
       Cl_Speed = min(max(floor(Cl_Speed + 0.5), 0), 2);
     ) : (
       band = 0;
@@ -3876,7 +3985,7 @@ file_avail(handle) >= 0 ? (
   // Write mode
   // The version number should reflect the ReEQ version when the file
   // format changed.
-  version = 125;
+  version = 126;
 
   file_var(0, version);
   file_var(0, NUM_BANDS);
@@ -3921,6 +4030,7 @@ file_avail(handle) >= 0 ? (
   file_mem(0, Band_SpecMode, NUM_BANDS); file_mem(0, Band_Lin, NUM_BANDS); file_mem(0, Band_Brick, NUM_BANDS);
   file_var(0, AG_Mode); file_var(0, ADAA_On);
   file_mem(0, Band_SpecSkew, NUM_BANDS);
+  file_mem(0, Band_Char, NUM_BANDS); file_mem(0, Band_Ofs, NUM_BANDS); file_var(0, MS_Offset);
 );
 
 flag_filter_update_all();
@@ -4130,6 +4240,23 @@ Band_Process15 = band16.filter.nrun>0 || !band16.filter.ri_resting();
 LP_Band[15] ? Band_Process15 = 0;
 AF_Quick15=Band_Group[15]===0?band16.filter.ri_fast_kind():0;
 Dyn_Par15 = Dyn_Active15 && !LP_Band[15] && band16.dpar && (band16.pfilt.nrun > 0 || !band16.pfilt.ri_resting());
+// ReEQ3 3.10: which bands have Character or an M/S offset to run (or an offset still gliding back to 0)
+Band_Post[0] = Band_Enabled[0] == BAND_STATE_ENABLED && (Band_Char[0] > 0 || Band_Ofs[0] != 0 || abs(band1.ofd) > 0.0001); Band_Post[0] ? band1.band_post_set(0);
+Band_Post[1] = Band_Enabled[1] == BAND_STATE_ENABLED && (Band_Char[1] > 0 || Band_Ofs[1] != 0 || abs(band2.ofd) > 0.0001); Band_Post[1] ? band2.band_post_set(1);
+Band_Post[2] = Band_Enabled[2] == BAND_STATE_ENABLED && (Band_Char[2] > 0 || Band_Ofs[2] != 0 || abs(band3.ofd) > 0.0001); Band_Post[2] ? band3.band_post_set(2);
+Band_Post[3] = Band_Enabled[3] == BAND_STATE_ENABLED && (Band_Char[3] > 0 || Band_Ofs[3] != 0 || abs(band4.ofd) > 0.0001); Band_Post[3] ? band4.band_post_set(3);
+Band_Post[4] = Band_Enabled[4] == BAND_STATE_ENABLED && (Band_Char[4] > 0 || Band_Ofs[4] != 0 || abs(band5.ofd) > 0.0001); Band_Post[4] ? band5.band_post_set(4);
+Band_Post[5] = Band_Enabled[5] == BAND_STATE_ENABLED && (Band_Char[5] > 0 || Band_Ofs[5] != 0 || abs(band6.ofd) > 0.0001); Band_Post[5] ? band6.band_post_set(5);
+Band_Post[6] = Band_Enabled[6] == BAND_STATE_ENABLED && (Band_Char[6] > 0 || Band_Ofs[6] != 0 || abs(band7.ofd) > 0.0001); Band_Post[6] ? band7.band_post_set(6);
+Band_Post[7] = Band_Enabled[7] == BAND_STATE_ENABLED && (Band_Char[7] > 0 || Band_Ofs[7] != 0 || abs(band8.ofd) > 0.0001); Band_Post[7] ? band8.band_post_set(7);
+Band_Post[8] = Band_Enabled[8] == BAND_STATE_ENABLED && (Band_Char[8] > 0 || Band_Ofs[8] != 0 || abs(band9.ofd) > 0.0001); Band_Post[8] ? band9.band_post_set(8);
+Band_Post[9] = Band_Enabled[9] == BAND_STATE_ENABLED && (Band_Char[9] > 0 || Band_Ofs[9] != 0 || abs(band10.ofd) > 0.0001); Band_Post[9] ? band10.band_post_set(9);
+Band_Post[10] = Band_Enabled[10] == BAND_STATE_ENABLED && (Band_Char[10] > 0 || Band_Ofs[10] != 0 || abs(band11.ofd) > 0.0001); Band_Post[10] ? band11.band_post_set(10);
+Band_Post[11] = Band_Enabled[11] == BAND_STATE_ENABLED && (Band_Char[11] > 0 || Band_Ofs[11] != 0 || abs(band12.ofd) > 0.0001); Band_Post[11] ? band12.band_post_set(11);
+Band_Post[12] = Band_Enabled[12] == BAND_STATE_ENABLED && (Band_Char[12] > 0 || Band_Ofs[12] != 0 || abs(band13.ofd) > 0.0001); Band_Post[12] ? band13.band_post_set(12);
+Band_Post[13] = Band_Enabled[13] == BAND_STATE_ENABLED && (Band_Char[13] > 0 || Band_Ofs[13] != 0 || abs(band14.ofd) > 0.0001); Band_Post[13] ? band14.band_post_set(13);
+Band_Post[14] = Band_Enabled[14] == BAND_STATE_ENABLED && (Band_Char[14] > 0 || Band_Ofs[14] != 0 || abs(band15.ofd) > 0.0001); Band_Post[14] ? band15.band_post_set(14);
+Band_Post[15] = Band_Enabled[15] == BAND_STATE_ENABLED && (Band_Char[15] > 0 || Band_Ofs[15] != 0 || abs(band16.ofd) > 0.0001); Band_Post[15] ? band16.band_post_set(15);
 
 Band_Group0 = Band_Group[0];
 Band_Group1 = Band_Group[1];
@@ -4299,6 +4426,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par0 ? band1.band_par(Band_Group0);
+  Band_Post[0] ? band1.band_post(0, Band_Group0);
   Band_Process1 ? (AF_Quick1?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick1===1?band2.filter.s1.ip_unity3(af_io):AF_Quick1===2?band2.filter.s1.ip_zero3(af_io):
@@ -4317,6 +4445,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par1 ? band2.band_par(Band_Group1);
+  Band_Post[1] ? band2.band_post(1, Band_Group1);
   Band_Process2 ? (AF_Quick2?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick2===1?band3.filter.s1.ip_unity3(af_io):AF_Quick2===2?band3.filter.s1.ip_zero3(af_io):
@@ -4335,6 +4464,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par2 ? band3.band_par(Band_Group2);
+  Band_Post[2] ? band3.band_post(2, Band_Group2);
   Band_Process3 ? (AF_Quick3?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick3===1?band4.filter.s1.ip_unity3(af_io):AF_Quick3===2?band4.filter.s1.ip_zero3(af_io):
@@ -4353,6 +4483,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par3 ? band4.band_par(Band_Group3);
+  Band_Post[3] ? band4.band_post(3, Band_Group3);
   Band_Process4 ? (AF_Quick4?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick4===1?band5.filter.s1.ip_unity3(af_io):AF_Quick4===2?band5.filter.s1.ip_zero3(af_io):
@@ -4371,6 +4502,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par4 ? band5.band_par(Band_Group4);
+  Band_Post[4] ? band5.band_post(4, Band_Group4);
   Band_Process5 ? (AF_Quick5?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick5===1?band6.filter.s1.ip_unity3(af_io):AF_Quick5===2?band6.filter.s1.ip_zero3(af_io):
@@ -4389,6 +4521,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par5 ? band6.band_par(Band_Group5);
+  Band_Post[5] ? band6.band_post(5, Band_Group5);
   Band_Process6 ? (AF_Quick6?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick6===1?band7.filter.s1.ip_unity3(af_io):AF_Quick6===2?band7.filter.s1.ip_zero3(af_io):
@@ -4407,6 +4540,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par6 ? band7.band_par(Band_Group6);
+  Band_Post[6] ? band7.band_post(6, Band_Group6);
   Band_Process7 ? (AF_Quick7?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick7===1?band8.filter.s1.ip_unity3(af_io):AF_Quick7===2?band8.filter.s1.ip_zero3(af_io):
@@ -4425,6 +4559,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par7 ? band8.band_par(Band_Group7);
+  Band_Post[7] ? band8.band_post(7, Band_Group7);
   Band_Process8 ? (AF_Quick8?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick8===1?band9.filter.s1.ip_unity3(af_io):AF_Quick8===2?band9.filter.s1.ip_zero3(af_io):
@@ -4443,6 +4578,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par8 ? band9.band_par(Band_Group8);
+  Band_Post[8] ? band9.band_post(8, Band_Group8);
   Band_Process9 ? (AF_Quick9?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick9===1?band10.filter.s1.ip_unity3(af_io):AF_Quick9===2?band10.filter.s1.ip_zero3(af_io):
@@ -4461,6 +4597,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par9 ? band10.band_par(Band_Group9);
+  Band_Post[9] ? band10.band_post(9, Band_Group9);
   Band_Process10 ? (AF_Quick10?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick10===1?band11.filter.s1.ip_unity3(af_io):AF_Quick10===2?band11.filter.s1.ip_zero3(af_io):
@@ -4479,6 +4616,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par10 ? band11.band_par(Band_Group10);
+  Band_Post[10] ? band11.band_post(10, Band_Group10);
   Band_Process11 ? (AF_Quick11?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick11===1?band12.filter.s1.ip_unity3(af_io):AF_Quick11===2?band12.filter.s1.ip_zero3(af_io):
@@ -4497,6 +4635,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par11 ? band12.band_par(Band_Group11);
+  Band_Post[11] ? band12.band_post(11, Band_Group11);
   Band_Process12 ? (AF_Quick12?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick12===1?band13.filter.s1.ip_unity3(af_io):AF_Quick12===2?band13.filter.s1.ip_zero3(af_io):
@@ -4515,6 +4654,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par12 ? band13.band_par(Band_Group12);
+  Band_Post[12] ? band13.band_post(12, Band_Group12);
   Band_Process13 ? (AF_Quick13?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick13===1?band14.filter.s1.ip_unity3(af_io):AF_Quick13===2?band14.filter.s1.ip_zero3(af_io):
@@ -4533,6 +4673,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par13 ? band14.band_par(Band_Group13);
+  Band_Post[13] ? band14.band_post(13, Band_Group13);
   Band_Process14 ? (AF_Quick14?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick14===1?band15.filter.s1.ip_unity3(af_io):AF_Quick14===2?band15.filter.s1.ip_zero3(af_io):
@@ -4551,6 +4692,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par14 ? band15.band_par(Band_Group14);
+  Band_Post[14] ? band15.band_post(14, Band_Group14);
   Band_Process15 ? (AF_Quick15?(
     af_io.l=spl0;af_io.r=spl1;
     AF_Quick15===1?band16.filter.s1.ip_unity3(af_io):AF_Quick15===2?band16.filter.s1.ip_zero3(af_io):
@@ -4569,6 +4711,7 @@ Listen_Process ? listen_filter.ivf_tick();
     );
   ););
   Dyn_Par15 ? band16.band_par(Band_Group15);
+  Band_Post[15] ? band16.band_post(15, Band_Group15);
 
 ) : (
   // Listen/Solo mode
@@ -4652,6 +4795,17 @@ Character > 0 && !Listen_Process ? (
   chr_dc0 += chr_hp * (spl0 - chr_dc0); spl0 -= chr_dc0;
   chr_dc1 += chr_hp * (spl1 - chr_dc1); spl1 -= chr_dc1;
 );
+
+// ReEQ3 3.10: the global M/S offset: the Side (positive) or the Mid (negative) delayed, up to 20 ms
+mso_t = MS_Offset * 0.001 * srate;
+MSO_D += OFS_K * (mso_t - MSO_D);
+(abs(MSO_D) > 0.0001 || mso_t != 0) && !Listen_Process ? (
+  mso_m = (spl0 + spl1) * 0.5; mso_s = (spl0 - spl1) * 0.5;
+  MSO_D > 0 ? (MSO_Buf[OFS_W] = mso_s; mso_s = ofs_read(MSO_Buf, min(MSO_D, OFS_N - 4)))
+            : (MSO_Buf[OFS_W] = mso_m; mso_m = ofs_read(MSO_Buf, min(-MSO_D, OFS_N - 4)));
+  spl0 = mso_m + mso_s; spl1 = mso_m - mso_s;
+);
+OFS_W = (OFS_W + 1) & (OFS_N - 1);
 
 // ReEQ3 Delta: only what the bands, Luftikus and Character change. The input waits as long as they
 // take (the delay REAPER is told), so the two line up. The gains, pan and the rest still follow.
@@ -11058,13 +11212,70 @@ function cl_mouse() local(bottom, x0, x1) (
  * ReEQ3: the Processing popover, from the toolbar: Zero Latency or Linear Phase and its resolution, the
  * Character and its oversampling, with the latency they add
  */
+/*
+ * ReEQ3 3.10: an M/S offset slider (-20..+20 ms, cubic so the first milliseconds get most of the travel):
+ * right of centre delays the Side, left the Mid. Drag sideways (Shift or Alt finely); a right click puts
+ * it back to 0. Returns the new value in ms.
+ */
+function ui_ofs_slider(id, x, y, w, h, v, pr) local(s, u, hov, cx, ux, lab) (
+  s = ui_pt(1);
+  x = floor(x); y = floor(y); w = floor(w); h = floor(h);
+  u = v >= 0 ? (v / 20) ^ (1 / 3) : -((-v / 20) ^ (1 / 3));
+  hov = ui_in(x, y, w, h);
+  pr && hov ? (ui_kd = id; ui_kd_y = mouse_x; button_focus = -2 - id; ui_block = 1) :
+  ui_kd == id && (mouse_cap & 1) ? (
+    u = min(max(u + (mouse_x - ui_kd_y) / (w * 0.5) * (mouse_cap & 24 ? 0.1 : 1), -1), 1);
+    ui_kd_y = mouse_x;
+    v = 20 * u * u * u; abs(v) < 0.0005 ? v = 0;
+  );
+  ui_rpress && hov ? (v = 0; u = 0; ui_block = 1);
+  ui_box(x, y, w, h, 5 * s, hov || ui_kd == id ? T_CONTROL_HOVER : T_CONTROL, 1, hov ? T_BORDER_HOVER : T_BORDER);
+  cx = x + w * 0.5; ux = cx + u * (w * 0.5 - 3 * s);
+  abs(ux - cx) >= 1 ? (ui_cola(T_ACCENT_FILL, 1); gfx_rect(min(cx, ux), y + 3 * s, abs(ux - cx), h - 6 * s));
+  v != 0 ? (ui_col(T_BORDER_HOVER); gfx_line(cx, y + 3 * s, cx, y + h - 4 * s, 0));
+  v != 0 ? (ui_col(T_ACCENT); gfx_rect(floor(ux) - 1, y + 2 * s, 2, h - 4 * s));
+  lab = #;
+  v == 0 ? strcpy(lab, "Off") : sprintf(lab, abs(v) < 1 ? "%s %.3f ms" : "%s %.2f ms", v > 0 ? "Side" : "Mid", abs(v));
+  gfx_setfont(v == 0 ? FONT_BODY : FONT_BODY_B); ui_col(v == 0 ? T_TEXT_DIM : T_TEXT);
+  ui_text_c(x, y, w, h, lab);
+  v;
+);
+
+/*
+ * ReEQ3 3.10: the band's FX popover (from FX in the band header): its own Character and M/S offset
+ */
+function ui_draw_fx_pop(b) local(s, pw, ph, px, py, x, y, w, inpop, pr, k, v) (
+  s = ui_pt(1);
+  pr = ui_press && !ui_pop_skip; ui_pop_skip = 0;
+  pw = 330 * s; ph = 30 * s + 10 * s + (22 * s + 8 * s) * 2 + 4 * s + 14 * s * 3 + 10 * s;
+  px = max(4 * s, min(ui_pop_x + ui_pop_w * 0.5 - pw * 0.5, gfx_w - pw - 4 * s));
+  py = ui_pop_frame(px, pw, ph);
+  inpop = ui_in(px, py, pw, ph);
+  ui_pop_head(px, py, pw, sprintf(#, "Band %d FX", b + 1), "On the band's region");
+  x = px + 11 * s; w = pw - 22 * s; y = py + 40 * s;
+  k = ui_prow(x, y, w, "CHARACTER", 3, Band_Char[b], pr, "Clean", "Subtle", "Warm", "", "");
+  k >= 0 && k != Band_Char[b] ? (Band_Char[b] = k; notify_dyn_state(b));
+  y += 30 * s;
+  ui_help_label(x, y, w, 22 * s, "M/S OFFSET");
+  gfx_setfont(FONT_CAP); ui_col(T_TEXT_SECONDARY); ui_text_l(x, y, 22 * s, "M/S OFFSET");
+  v = ui_ofs_slider(61, x + 92 * s, y, w - 92 * s, 22 * s, Band_Ofs[b], pr);
+  v != Band_Ofs[b] ? (Band_Ofs[b] = v; ui_kd != 61 ? notify_dyn_state(b));
+  y += 30 * s + 4 * s;
+  gfx_setfont(FONT_CAP); ui_col(T_TEXT_DIM);
+  ui_text_l(x, y, 14 * s, "The band's frequency area, after its filter: around a bell's");
+  ui_text_l(x, y + 14 * s, 14 * s, "frequency, below a low shelf or high cut, above a high shelf.");
+  ui_text_l(x, y + 28 * s, 14 * s, "Right of centre delays its Side, left its Mid. Right click: 0.");
+  pr ? (!inpop ? ui_popup = 0; ui_block = 1);
+  gfx_setfont(FONT_BASE);
+);
+
 function ui_draw_proc_pop() local(s, pad, pw, ph, px, py, x, y, w, pr, skip, k, lat, inpop) (
   s = ui_pt(1);
   skip = ui_pop_skip; ui_pop_skip = 0;
   pr = ui_press && !skip;
   ui_pop_x = ui_bar_px; ui_pop_y = ui_bar_py; ui_pop_w = ui_bar_pw;
   pad = 11 * s; pw = 360 * s;
-  ph = 30 * s + 10 * s + (22 * s + 8 * s) * 5 + 8 * s + 1 + 8 * s + 14 * s * 4 + 11 * s;
+  ph = 30 * s + 10 * s + (22 * s + 8 * s) * 6 + 8 * s + 1 + 8 * s + 14 * s * 5 + 11 * s;
   px = floor(max(4 * s, min(ui_bar_px, gfx_w - pw - 4 * s)));
   py = ui_pop_frame(px, pw, ph);
   inpop = ui_in(px, py, pw, ph);
@@ -11087,6 +11298,12 @@ function ui_draw_proc_pop() local(s, pad, pw, ph, px, py, x, y, w, pr, skip, k, 
   k = ui_prow(x, y, w, "ANTI-ALIAS", 2, ADAA_On ? 1 : 0, pr, "Off", "ADAA", "", "", "");
   k >= 0 ? (ADAA_On = k; caL.chr_aa_reset(); caR.chr_aa_reset());
   y += 22 * s + 8 * s;
+  // ReEQ3 3.10: the global M/S offset
+  ui_help_label(x, y, w, 22 * s, "M/S OFFSET");
+  gfx_setfont(FONT_CAP); ui_col(T_TEXT_SECONDARY); ui_text_l(x, y, 22 * s, "M/S OFFSET");
+  k = ui_ofs_slider(60, x + 92 * s, y, w - 92 * s, 22 * s, MS_Offset, pr && !skip);
+  k != MS_Offset ? (MS_Offset = k; Gfx_PV += 1);
+  y += 22 * s + 8 * s;
   ui_col(T_BORDER_SUBTLE); gfx_line(x, y, x + w, y, 0);
   y += 1 + 8 * s;
   gfx_setfont(FONT_CAP); ui_col(T_TEXT_DIM);
@@ -11094,6 +11311,7 @@ function ui_draw_proc_pop() local(s, pad, pw, ph, px, py, x, y, w, pr, skip, k, 
   ui_text_l(x, y + 14 * s, 14 * s, "Spectral bands always run at that resolution.");
   ui_text_l(x, y + 28 * s, 14 * s, "Oversampling: Character and the transformer (31 or 37 samples each).");
   ui_text_l(x, y + 42 * s, 14 * s, "ADAA lowers their aliasing with Oversample Off, at no latency.");
+  ui_text_l(x, y + 56 * s, 14 * s, "M/S offset: right delays the Side, left the Mid (right click: 0).");
 
   ui_top_pop_close(px, py, pw, ph, pr, skip);
   gfx_setfont(FONT_BASE);
@@ -11709,6 +11927,14 @@ function ui_draw_panel()
     ui_button(dx, hy, dw, hh, "LIN", Band_Lin[b] ? 1 : 0) ? (Band_Lin[b] = !Band_Lin[b]; flag_filter_update(b); notify_dyn_state(b));
     gx2 += dw + 8 * s;
   );
+  // ReEQ3 3.10: FX, the band's own Character and M/S offset (lit when either is in use)
+  dx = gx2 + gw2 + 8 * s;
+  gfx_setfont(FONT_BODY_B); dw = ui_text_w("FX") + 18 * s;
+  ui_help(dx, hy, dw, hh, "Band FX\nCharacter (Subtle, Warm) and an M/S offset\n(the Side or the Mid delayed, up to 20 ms)\non this band's frequency area.");
+  ui_button(dx, hy, dw, hh, "FX", Band_Char[b] > 0 || Band_Ofs[b] != 0 ? 1 : 0) ? (
+    ui_popup = 12; ui_pop_skip = 1; ui_block = 1; ui_pop_x = dx; ui_pop_y = hy; ui_pop_w = dw;
+  );
+  gx2 += dw + 8 * s;
 
   // Header: dynamics, for bells and shelves. DYN, then on a dynamic band its detection source and Listen
   // (the detector's signal, an ear, so it isn't mistaken for the band solo's headphones). le is where
@@ -11911,7 +12137,8 @@ function ui_draw_panel()
     dyn ? ui_draw_dyn_block(b, hl, y, x + w);
 
     // Pickers draw last so they sit on top
-    ui_popup == 1 ? ui_draw_shape_pop(b) : ui_popup == 2 ? ui_draw_stereo_pop(b) : ui_popup == 7 && dyn ? ui_draw_dyn_source_pop(b);
+    ui_popup == 1 ? ui_draw_shape_pop(b) : ui_popup == 2 ? ui_draw_stereo_pop(b) : ui_popup == 7 && dyn ? ui_draw_dyn_source_pop(b) :
+    ui_popup == 12 ? ui_draw_fx_pop(b);
   ) : ui_popup = 0;
 
   gfx_setfont(FONT_BASE);
